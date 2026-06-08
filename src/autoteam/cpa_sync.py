@@ -312,6 +312,7 @@ def sync_from_cpa():
     - 不删除本地账号记录，仅补充/更新 auth_file
     """
     from autoteam.accounts import STATUS_STANDBY, find_account, load_accounts, save_accounts
+    from autoteam.mail_provider import infer_mail_provider_from_email, infer_mail_service_from_email
 
     AUTH_DIR.mkdir(exist_ok=True)
 
@@ -461,9 +462,25 @@ def sync_from_cpa():
 
         acc = find_account(accounts, email)
         resolved_path = str(normalized_path.resolve())
+        inferred_service_id = infer_mail_service_from_email(email) or None
+        inferred_provider = infer_mail_provider_from_email(email)
         if acc:
+            acc_changed = False
             if acc.get("auth_file") != resolved_path:
                 acc["auth_file"] = resolved_path
+                acc_changed = True
+            if inferred_service_id and not acc.get("mail_service_id"):
+                acc["mail_service_id"] = inferred_service_id
+                acc_changed = True
+            if (
+                inferred_provider
+                and not acc.get("mail_provider")
+                and acc.get("mail_account_id") is None
+                and acc.get("cloudmail_account_id") is None
+            ):
+                acc["mail_provider"] = inferred_provider
+                acc_changed = True
+            if acc_changed:
                 changed_accounts = True
                 updated_accounts += 1
         else:
@@ -471,6 +488,9 @@ def sync_from_cpa():
                 {
                     "email": email,
                     "password": "",
+                    "mail_service_id": inferred_service_id,
+                    "mail_provider": inferred_provider,
+                    "mail_account_id": None,
                     "cloudmail_account_id": None,
                     "status": STATUS_STANDBY,
                     "auth_file": resolved_path,
@@ -478,6 +498,13 @@ def sync_from_cpa():
                     "quota_resets_at": None,
                     "created_at": time.time(),
                     "last_active_at": None,
+                    "auth_retry_count": 0,
+                    "auth_last_error": None,
+                    "auth_last_error_detail": None,
+                    "auth_last_failed_at": None,
+                    "auth_retry_after": None,
+                    "auth_retry_paused": False,
+                    "disabled": False,
                 }
             )
             changed_accounts = True
@@ -521,7 +548,7 @@ def sync_to_cpa():
     - active 且 CPA 没有 → 上传
     - CPA 有但不是 active（或本地已删除）→ 从 CPA 删除
     """
-    from autoteam.accounts import STATUS_ACTIVE, load_accounts, save_accounts
+    from autoteam.accounts import STATUS_ACTIVE, is_account_disabled, load_accounts, save_accounts
 
     accounts = load_accounts()
     local_emails = {a["email"].lower() for a in accounts}
@@ -544,6 +571,8 @@ def sync_to_cpa():
     # active 账号的认证文件
     active_files = {}
     for acc in accounts:
+        if is_account_disabled(acc):
+            continue
         if acc["status"] == STATUS_ACTIVE and acc.get("auth_file"):
             path = Path(acc["auth_file"])
             if path.exists():

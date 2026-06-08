@@ -6,8 +6,14 @@ from pathlib import Path
 
 from autoteam.accounts import find_account, load_accounts, save_accounts
 from autoteam.admin_state import get_chatgpt_account_id
-from autoteam.cloudmail import CloudMailClient
-from autoteam.cpa_sync import delete_from_cpa, list_cpa_files, sync_to_cpa
+from autoteam.mail_provider import (
+    get_account_mail_account_id,
+    get_account_mail_provider,
+    get_account_mail_service_id,
+    get_mail_client_for_account,
+)
+from autoteam.sync_targets import delete_account_from_configured_targets
+from autoteam.sync_targets import sync_to_configured_targets as sync_to_cpa
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +44,17 @@ def _parse_team_api_json(response, label):
         if "<html" in lower_body or "<!doctype" in lower_body:
             raise RuntimeError(f"{label}接口返回了非 JSON 内容（疑似登录页或错误页），请重新完成管理员登录") from exc
         raise RuntimeError(f"{label}接口返回了非 JSON 内容: {_response_excerpt(body)}") from exc
+
+
+def _extract_remote_cleanup_errors(results):
+    errors = {}
+    for target, target_result in (results or {}).items():
+        if not isinstance(target_result, dict):
+            continue
+        error = str(target_result.get("error") or "").strip()
+        if error:
+            errors[str(target)] = error
+    return errors
 
 
 def fetch_team_state(chatgpt_api):
@@ -79,6 +96,8 @@ def delete_managed_account(
         "local_record": False,
         "local_auth_files": [],
         "cpa_files": [],
+        "sub2api_accounts": [],
+        "remote_errors": {},
         "team_member_removed": False,
         "invite_removed": False,
         "cloudmail_deleted": False,
@@ -145,13 +164,14 @@ def delete_managed_account(
                 cleanup["local_auth_files"].append(path.name)
                 logger.info("[账号] 已删除本地 auth: %s", path.name)
 
-        cpa_names = set(cleanup["local_auth_files"])
-        for item in list_cpa_files():
-            item_email = (item.get("email") or "").lower()
-            item_name = item.get("name") or ""
-            if item_email == email_l or item_name in cpa_names:
-                if delete_from_cpa(item_name):
-                    cleanup["cpa_files"].append(item_name)
+        remote_cleanup = delete_account_from_configured_targets(
+            email,
+            auth_names=list(cleanup["local_auth_files"]),
+            include_disabled=True,
+        )
+        cleanup["cpa_files"] = list((remote_cleanup.get("cpa") or {}).get("deleted", []))
+        cleanup["sub2api_accounts"] = list((remote_cleanup.get("sub2api") or {}).get("deleted", []))
+        cleanup["remote_errors"] = _extract_remote_cleanup_errors(remote_cleanup)
 
         if acc:
             accounts = [item for item in accounts if item["email"].lower() != email_l]
@@ -159,18 +179,28 @@ def delete_managed_account(
             cleanup["local_record"] = True
             logger.info("[账号] 已删除本地记录: %s", email)
 
-            cloudmail_account_id = acc.get("cloudmail_account_id")
-            if remove_cloudmail and cloudmail_account_id:
+            mail_account_id = get_account_mail_account_id(acc)
+            if remove_cloudmail and mail_account_id is not None:
                 try:
-                    if mail_client is None:
-                        own_mail_client = CloudMailClient()
+                    expected_service_id = get_account_mail_service_id(acc)
+                    provider = get_account_mail_provider(acc)
+                    current_service_id = str(getattr(mail_client, "service_id", None) or "").strip()
+                    current_provider = str(getattr(mail_client, "provider_name", "") or "").strip()
+                    needs_new_client = mail_client is None
+                    if not needs_new_client and expected_service_id:
+                        needs_new_client = current_service_id != expected_service_id
+                    elif not needs_new_client:
+                        needs_new_client = current_provider != provider
+
+                    if needs_new_client:
+                        own_mail_client = get_mail_client_for_account(acc)
                         own_mail_client.login()
                         mail_client = own_mail_client
-                    resp = mail_client.delete_account(cloudmail_account_id)
+                    resp = mail_client.delete_account(mail_account_id)
                     if resp.get("code") == 200:
                         cleanup["cloudmail_deleted"] = True
                 except Exception as exc:
-                    logger.warning("[账号] 删除 CloudMail 账户失败: %s", exc)
+                    logger.warning("[账号] 删除邮箱提供者账户失败: %s", exc)
 
         if sync_cpa_after:
             sync_to_cpa()

@@ -3,6 +3,9 @@
 import json
 import logging
 import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -14,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from autoteam.config import API_KEY
-from autoteam.textio import read_text
+from autoteam.textio import parse_env_line, read_text, write_text
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,11 @@ _AUTH_SKIP_PATHS = {"/api/auth/check", "/api/setup/status", "/api/setup/save"}
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
+    try:
+        _maybe_reload_runtime_config_from_env_file()
+    except Exception as exc:
+        logger.warning("[配置] 自动热加载失败: %s", exc)
+
     path = request.url.path
     # 不鉴权的路径：非 /api 路径、auth/check 端点
     if not path.startswith("/api/") or path in _AUTH_SKIP_PATHS:
@@ -68,84 +76,936 @@ def check_auth(request: Request):
 
 
 class SetupConfig(BaseModel):
+    MAIL_PROVIDER: str = "cloudmail"
+    MAIL_SERVICES_JSON: str = ""
+    MAIL_SERVICE_DEFAULT: str = ""
+    mail_services: list[dict] = []
+    mail_service_default: str = ""
     CLOUDMAIL_BASE_URL: str = ""
     CLOUDMAIL_EMAIL: str = ""
     CLOUDMAIL_PASSWORD: str = ""
     CLOUDMAIL_DOMAIN: str = ""
+    CF_TEMP_EMAIL_BASE_URL: str = ""
+    CF_TEMP_EMAIL_ADMIN_PASSWORD: str = ""
+    CF_TEMP_EMAIL_DOMAIN: str = ""
+    SYNC_TARGET_CPA: str | bool = ""
     CPA_URL: str = "http://127.0.0.1:8317"
     CPA_KEY: str = ""
+    SYNC_TARGET_SUB2API: str | bool = ""
+    SUB2API_URL: str = ""
+    SUB2API_EMAIL: str = ""
+    SUB2API_PASSWORD: str = ""
+    SUB2API_GROUP: str = ""
+    SUB2API_PROXY: str | int = ""
+    SUB2API_CONCURRENCY: str | int = "10"
+    SUB2API_PRIORITY: str | int = "1"
+    SUB2API_RATE_MULTIPLIER: str | int | float = "1"
+    SUB2API_AUTO_PAUSE_ON_EXPIRED: str | bool = "true"
+    SUB2API_MODEL_WHITELIST: str = ""
+    SUB2API_OPENAI_WS_MODE: str = "off"
+    SUB2API_OPENAI_PASSTHROUGH: str | bool = "false"
+    SUB2API_OVERWRITE_ACCOUNT_SETTINGS: str | bool = "false"
     PLAYWRIGHT_PROXY_URL: str = ""
     PLAYWRIGHT_PROXY_BYPASS: str = ""
     API_KEY: str = ""
 
 
-@app.get("/api/setup/status")
-def get_setup_status():
-    """检查配置是否完整"""
+class SourceConfig(BaseModel):
+    content: str = ""
+
+
+_RUNTIME_CONFIG_CLEARABLE_FIELDS = {
+    "MAIL_PROVIDER",
+    "MAIL_SERVICES_JSON",
+    "MAIL_SERVICE_DEFAULT",
+    "CLOUDMAIL_BASE_URL",
+    "CLOUDMAIL_EMAIL",
+    "CLOUDMAIL_PASSWORD",
+    "CLOUDMAIL_DOMAIN",
+    "CF_TEMP_EMAIL_BASE_URL",
+    "CF_TEMP_EMAIL_ADMIN_PASSWORD",
+    "CF_TEMP_EMAIL_DOMAIN",
+    "SUB2API_GROUP",
+    "SUB2API_PROXY",
+    "SUB2API_MODEL_WHITELIST",
+    "PLAYWRIGHT_PROXY_URL",
+    "PLAYWRIGHT_PROXY_BYPASS",
+}
+
+_CLOUDMAIL_REQUIRED_KEYS = ("CLOUDMAIL_BASE_URL", "CLOUDMAIL_EMAIL", "CLOUDMAIL_PASSWORD", "CLOUDMAIL_DOMAIN")
+_CF_TEMP_EMAIL_REQUIRED_KEYS = (
+    "CF_TEMP_EMAIL_BASE_URL",
+    "CF_TEMP_EMAIL_ADMIN_PASSWORD",
+    "CF_TEMP_EMAIL_DOMAIN",
+)
+_CPA_REQUIRED_KEYS = ("CPA_URL", "CPA_KEY")
+_SUB2API_REQUIRED_KEYS = ("SUB2API_URL", "SUB2API_EMAIL", "SUB2API_PASSWORD")
+_SYNC_TARGET_TOGGLE_KEYS = ("SYNC_TARGET_CPA", "SYNC_TARGET_SUB2API")
+
+_ALL_RUNTIME_ENV_KEYS = [
+    "MAIL_PROVIDER",
+    "MAIL_SERVICES_JSON",
+    "MAIL_SERVICE_DEFAULT",
+    "CLOUDMAIL_BASE_URL",
+    "CLOUDMAIL_EMAIL",
+    "CLOUDMAIL_PASSWORD",
+    "CLOUDMAIL_DOMAIN",
+    "CF_TEMP_EMAIL_BASE_URL",
+    "CF_TEMP_EMAIL_ADMIN_PASSWORD",
+    "CF_TEMP_EMAIL_DOMAIN",
+    "CHATGPT_ACCOUNT_ID",
+    "SYNC_TARGET_CPA",
+    "CPA_URL",
+    "CPA_KEY",
+    "SYNC_TARGET_SUB2API",
+    "SUB2API_URL",
+    "SUB2API_EMAIL",
+    "SUB2API_PASSWORD",
+    "SUB2API_GROUP",
+    "SUB2API_PROXY",
+    "SUB2API_CONCURRENCY",
+    "SUB2API_PRIORITY",
+    "SUB2API_RATE_MULTIPLIER",
+    "SUB2API_AUTO_PAUSE_ON_EXPIRED",
+    "SUB2API_MODEL_WHITELIST",
+    "SUB2API_OPENAI_WS_MODE",
+    "SUB2API_OPENAI_PASSTHROUGH",
+    "SUB2API_OVERWRITE_ACCOUNT_SETTINGS",
+    "EMAIL_POLL_INTERVAL",
+    "EMAIL_POLL_TIMEOUT",
+    "API_KEY",
+    "AUTO_CHECK_INTERVAL",
+    "AUTO_CHECK_TARGET_SEATS",
+    "AUTO_CHECK_THRESHOLD",
+    "AUTO_CHECK_MIN_LOW",
+    "AUTO_CHECK_RETRY_ADD_PHONE",
+    "AUTO_CHECK_ADD_PHONE_MAX_RETRIES",
+    "PLAYWRIGHT_PROXY_URL",
+    "PLAYWRIGHT_PROXY_SERVER",
+    "PLAYWRIGHT_PROXY_USERNAME",
+    "PLAYWRIGHT_PROXY_PASSWORD",
+    "PLAYWRIGHT_PROXY_BYPASS",
+]
+_RUNTIME_ENV_BASE = {key: os.environ.get(key) for key in _ALL_RUNTIME_ENV_KEYS}
+_runtime_env_reload_lock = threading.Lock()
+_runtime_env_reload_state = {"signature": None}
+
+
+def _runtime_config_prompt_map():
+    from autoteam.setup_wizard import REQUIRED_CONFIGS
+
+    return {key: prompt for key, prompt, _default, _optional in REQUIRED_CONFIGS}
+
+
+def _current_runtime_env():
+    from autoteam.setup_wizard import _read_env
+
+    env = _read_env()
+    merged = {key: value for key, value in os.environ.items()}
+    merged.update({key: value for key, value in env.items() if value is not None})
+    return merged
+
+
+def _missing_runtime_configs(keys: tuple[str, ...] | list[str], *, env: dict[str, str] | None = None):
+    env_values = env or _current_runtime_env()
+    prompt_map = _runtime_config_prompt_map()
+    missing = []
+    for key in keys:
+        value = (env_values.get(key, "") or "").strip()
+        if not value:
+            missing.append((key, prompt_map.get(key, key)))
+    return missing
+
+
+def _format_missing_runtime_configs(missing: list[tuple[str, str]]) -> str:
+    return "、".join(f"{key}（{prompt}）" for key, prompt in missing)
+
+
+def _effective_sync_target_states(env: dict[str, str] | None = None):
+    from autoteam.sync_targets import get_sync_target_states
+
+    return get_sync_target_states(env or _current_runtime_env())
+
+
+def _runtime_required_keys(env: dict[str, str] | None = None) -> set[str]:
+    from autoteam.mail_provider import get_mail_provider_name, get_mail_provider_required_keys
+
+    states = _effective_sync_target_states(env)
+    provider = get_mail_provider_name(env)
+    required = set(get_mail_provider_required_keys(provider))
+    required.add("API_KEY")
+    if states.get("cpa"):
+        required.update(_CPA_REQUIRED_KEYS)
+    if states.get("sub2api"):
+        required.update(_SUB2API_REQUIRED_KEYS)
+    return required
+
+
+def _format_mail_service_missing_fields(missing: list[str]) -> str:
+    prompt_map = {
+        "base_url": "base_url",
+        "email": "email",
+        "password": "password",
+        "admin_password": "admin_password",
+        "domain": "domain",
+    }
+    return "、".join(prompt_map.get(field, field) for field in missing)
+
+
+def _require_runtime_configs(
+    keys: tuple[str, ...] | list[str], action_label: str, *, env: dict[str, str] | None = None
+):
+    missing = _missing_runtime_configs(keys, env=env)
+    if not missing:
+        return
+
+    detail = _format_missing_runtime_configs(missing)
+    raise HTTPException(status_code=400, detail=f"{action_label} 前请先在配置面板填写：{detail}")
+
+
+def _require_mail_provider_configs(
+    action_label: str, *, provider: str | None = None, env: dict[str, str] | None = None
+):
+    from autoteam.mail_provider import (
+        get_default_mail_service,
+        get_mail_provider_name,
+        get_mail_provider_prompt,
+        get_mail_provider_required_keys,
+        get_mail_service_display_name,
+        get_mail_service_missing_fields,
+        get_mail_services,
+        normalize_mail_provider,
+    )
+
+    env_values = env or _current_runtime_env()
+    default_service = get_default_mail_service(env_values)
+    if default_service:
+        resolved_service = default_service
+        if provider:
+            target_provider = normalize_mail_provider(provider, default="")
+            matches = [item for item in get_mail_services(env_values) if item.get("type") == target_provider]
+            if len(matches) == 1:
+                resolved_service = matches[0]
+
+        missing_fields = get_mail_service_missing_fields(resolved_service)
+        if missing_fields:
+            label = get_mail_service_display_name(resolved_service)
+            detail = _format_mail_service_missing_fields(missing_fields)
+            raise HTTPException(
+                status_code=400,
+                detail=f"{action_label} 前请先在配置面板补全邮箱服务（{label}）配置：{detail}",
+            )
+        return
+
+    resolved_provider = provider or get_mail_provider_name(env_values)
+    missing = _missing_runtime_configs(get_mail_provider_required_keys(resolved_provider), env=env_values)
+    if not missing:
+        return
+
+    detail = _format_missing_runtime_configs(missing)
+    provider_label = get_mail_provider_prompt(resolved_provider)
+    raise HTTPException(
+        status_code=400,
+        detail=f"{action_label} 前请先在配置面板填写当前邮箱服务（{provider_label}）配置：{detail}",
+    )
+
+
+def _require_pool_operation_configs(action_label: str):
+    from autoteam.sync_targets import get_enabled_sync_targets
+
+    env = _current_runtime_env()
+    _require_mail_provider_configs(action_label, env=env)
+
+    enabled_targets = get_enabled_sync_targets(env)
+    if not enabled_targets:
+        raise HTTPException(
+            status_code=400, detail=f"{action_label} 前请先在配置面板启用至少一个远端同步目标（CPA 或 Sub2API）"
+        )
+
+    missing = _missing_runtime_configs(
+        [
+            key
+            for target in enabled_targets
+            for key in (
+                _CPA_REQUIRED_KEYS if target == "cpa" else _SUB2API_REQUIRED_KEYS if target == "sub2api" else ()
+            )
+        ],
+        env=env,
+    )
+    if missing:
+        detail = _format_missing_runtime_configs(missing)
+        raise HTTPException(status_code=400, detail=f"{action_label} 前请先在配置面板填写：{detail}")
+
+
+def _require_account_mail_configs(account: dict, action_label: str):
+    from autoteam.mail_provider import (
+        get_account_mail_service,
+        get_mail_service_display_name,
+        get_mail_service_missing_fields,
+    )
+
+    env = _current_runtime_env()
+    service = get_account_mail_service(account, env=env)
+    if not service:
+        email = str((account or {}).get("email") or "").strip() or "<unknown>"
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{action_label} 前无法唯一确定账号 {email} 对应的邮箱服务；"
+                "请检查 mail_service_id，或确保该邮箱域名只匹配一个已配置邮箱服务"
+            ),
+        )
+
+    missing_fields = get_mail_service_missing_fields(service)
+    if not missing_fields:
+        return
+
+    label = get_mail_service_display_name(service)
+    detail = _format_mail_service_missing_fields(missing_fields)
+    raise HTTPException(status_code=400, detail=f"{action_label} 前请先补全邮箱服务（{label}）配置：{detail}")
+
+
+def _require_cpa_configs(action_label: str):
+    _require_runtime_configs(_CPA_REQUIRED_KEYS, action_label)
+
+
+def _require_sync_target_configs(action_label: str):
+    from autoteam.sync_targets import get_enabled_sync_targets
+
+    env = _current_runtime_env()
+    enabled_targets = get_enabled_sync_targets(env)
+    if not enabled_targets:
+        raise HTTPException(
+            status_code=400, detail=f"{action_label} 前请先在配置面板启用至少一个远端同步目标（CPA 或 Sub2API）"
+        )
+
+    missing = _missing_runtime_configs(
+        [
+            key
+            for target in enabled_targets
+            for key in (
+                _CPA_REQUIRED_KEYS if target == "cpa" else _SUB2API_REQUIRED_KEYS if target == "sub2api" else ()
+            )
+        ],
+        env=env,
+    )
+    if missing:
+        detail = _format_missing_runtime_configs(missing)
+        raise HTTPException(status_code=400, detail=f"{action_label} 前请先在配置面板填写：{detail}")
+
+
+def _collect_config_fields(*, include_values: bool = False, configs=None):
+    from autoteam.mail_provider import get_default_mail_service_id, get_mail_provider_name, get_mail_services
     from autoteam.setup_wizard import REQUIRED_CONFIGS, _read_env
 
     env = _read_env()
+    merged_env = dict(os.environ)
+    merged_env.update(env)
+    target_states = _effective_sync_target_states(merged_env)
+    runtime_required_keys = _runtime_required_keys(merged_env)
+    mail_provider = get_mail_provider_name(merged_env)
+    mail_services = get_mail_services(merged_env)
+    mail_service_default = get_default_mail_service_id(merged_env, services=mail_services)
+    config_items = configs or REQUIRED_CONFIGS
     fields = []
     all_ok = True
-    for key, prompt, default, optional in REQUIRED_CONFIGS:
-        val = env.get(key, "") or os.environ.get(key, "")
-        ok = bool(val)
-        if not ok and not optional:
+    for key, prompt, default, optional in config_items:
+        raw_value = env.get(key, "") or os.environ.get(key, "")
+        if key == "SYNC_TARGET_CPA":
+            raw_value = "true" if target_states.get("cpa") else "false"
+            configured = True
+        elif key == "SYNC_TARGET_SUB2API":
+            raw_value = "true" if target_states.get("sub2api") else "false"
+            configured = True
+        elif key == "MAIL_PROVIDER":
+            raw_value = mail_provider
+            configured = True
+        else:
+            configured = bool(raw_value)
+        if not configured and (key in runtime_required_keys or not optional):
             all_ok = False
-        fields.append({"key": key, "prompt": prompt, "default": default, "optional": optional, "configured": ok})
-    return {"configured": all_ok, "fields": fields}
+
+        field = {
+            "key": key,
+            "prompt": prompt,
+            "default": default,
+            "optional": optional,
+            "configured": configured,
+        }
+        if include_values:
+            field["value"] = raw_value if raw_value != "" else default
+            field["runtime_required"] = key in runtime_required_keys
+        fields.append(field)
+    return {
+        "configured": all_ok,
+        "fields": fields,
+        "mail_services": mail_services,
+        "mail_service_default": mail_service_default,
+    }
+
+
+def _reload_runtime_config_modules():
+    import importlib
+
+    import autoteam.config
+
+    modules = [autoteam.config]
+    for module_name in (
+        "autoteam.cloudmail",
+        "autoteam.cloudflare_temp_email",
+        "autoteam.mail_provider",
+        "autoteam.cpa_sync",
+        "autoteam.sub2api_sync",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:
+            continue
+        modules.append(module)
+
+    for module in modules:
+        importlib.reload(module)
+
+
+def _restore_runtime_env(previous_env: dict[str, str | None]):
+    for key, previous in previous_env.items():
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+def _runtime_env_file_signature():
+    from autoteam.setup_wizard import ENV_FILE
+
+    if not ENV_FILE.exists():
+        return None
+    stat = ENV_FILE.stat()
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _read_runtime_env_file_text():
+    from autoteam.setup_wizard import ENV_FILE
+
+    if not ENV_FILE.exists():
+        return ""
+    return read_text(ENV_FILE)
+
+
+def _read_runtime_source_text():
+    from autoteam.setup_wizard import ENV_EXAMPLE, ENV_FILE
+
+    if ENV_FILE.exists():
+        return read_text(ENV_FILE), str(ENV_FILE)
+    if ENV_EXAMPLE.exists():
+        return read_text(ENV_EXAMPLE), str(ENV_FILE)
+    return "", str(ENV_FILE)
+
+
+def _write_runtime_source_text(content: str):
+    from autoteam.setup_wizard import ENV_FILE
+
+    write_text(ENV_FILE, content)
+
+
+def _restore_runtime_source_text(previous_exists: bool, previous_content: str):
+    from autoteam.setup_wizard import ENV_FILE
+
+    if previous_exists:
+        write_text(ENV_FILE, previous_content)
+        return
+    if ENV_FILE.exists():
+        ENV_FILE.unlink()
+
+
+def _load_env_values_from_source(content: str, env_keys: list[str]):
+    values = {key: "" for key in env_keys}
+    for line in content.splitlines():
+        parsed = parse_env_line(line)
+        if not parsed:
+            continue
+        key, value = parsed
+        if key in values:
+            values[key] = value
+    return values
+
+
+def _load_present_env_values_from_source(content: str, env_keys: list[str]):
+    allowed = set(env_keys)
+    values = {}
+    for line in content.splitlines():
+        parsed = parse_env_line(line)
+        if not parsed:
+            continue
+        key, value = parsed
+        if key in allowed:
+            values[key] = value
+    return values
+
+
+def _validate_runtime_required_values(values: dict[str, str]):
+    from autoteam.setup_wizard import STARTUP_REQUIRED_CONFIGS
+
+    return [
+        f"{key} ({prompt})"
+        for key, prompt, _default, optional in STARTUP_REQUIRED_CONFIGS
+        if not optional and not values.get(key)
+    ]
+
+
+def _parse_bool_text(value: object, *, default: bool | None = None) -> bool | None:
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text:
+        return default
+    lowered = text.lower()
+    if lowered in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    if lowered in {"0", "false", "no", "off", "disabled"}:
+        return False
+    raise ValueError(f"无效布尔值: {value}")
+
+
+def _validate_runtime_optional_values(values: dict[str, str]):
+    normalized = dict(values)
+
+    def _normalize_positive_int(key: str):
+        raw = str(normalized.get(key, "") or "").strip()
+        if not raw:
+            return
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{key} 必须是正整数") from exc
+        if value <= 0:
+            raise ValueError(f"{key} 必须是正整数")
+        normalized[key] = str(value)
+
+    def _normalize_int(key: str):
+        raw = str(normalized.get(key, "") or "").strip()
+        if not raw:
+            return
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{key} 必须是整数") from exc
+        normalized[key] = str(value)
+
+    def _normalize_positive_float(key: str):
+        raw = str(normalized.get(key, "") or "").strip()
+        if not raw:
+            return
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{key} 必须是大于 0 的数字") from exc
+        if value <= 0:
+            raise ValueError(f"{key} 必须是大于 0 的数字")
+        normalized[key] = format(value, "g")
+
+    def _normalize_bool(key: str):
+        try:
+            value = _parse_bool_text(normalized.get(key, ""), default=None)
+        except ValueError as exc:
+            raise ValueError(f"{key} 必须是 true 或 false") from exc
+        if value is None:
+            return
+        normalized[key] = "true" if value else "false"
+
+    def _normalize_sub2api_proxy(key: str):
+        raw = str(normalized.get(key, "") or "").strip()
+        if not raw:
+            normalized[key] = ""
+            return
+        if raw.lstrip("+-").isdigit():
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise ValueError(f"{key} 必须是 Sub2API 代理 ID（正整数）或代理名称") from exc
+            if value <= 0:
+                raise ValueError(f"{key} 必须是 Sub2API 代理 ID（正整数）或代理名称")
+            normalized[key] = str(value)
+            return
+        normalized[key] = raw
+
+    _normalize_sub2api_proxy("SUB2API_PROXY")
+    _normalize_positive_int("SUB2API_CONCURRENCY")
+    _normalize_int("SUB2API_PRIORITY")
+    _normalize_positive_float("SUB2API_RATE_MULTIPLIER")
+    _normalize_bool("SUB2API_AUTO_PAUSE_ON_EXPIRED")
+    _normalize_bool("SUB2API_OPENAI_PASSTHROUGH")
+    _normalize_bool("SUB2API_OVERWRITE_ACCOUNT_SETTINGS")
+
+    ws_mode = str(normalized.get("SUB2API_OPENAI_WS_MODE", "") or "").strip().lower()
+    if ws_mode:
+        if ws_mode not in {"off", "ctx_pool", "passthrough"}:
+            raise ValueError("SUB2API_OPENAI_WS_MODE 必须是 off、ctx_pool 或 passthrough")
+        normalized["SUB2API_OPENAI_WS_MODE"] = ws_mode
+
+    whitelist = str(normalized.get("SUB2API_MODEL_WHITELIST", "") or "").strip()
+    if whitelist:
+        normalized["SUB2API_MODEL_WHITELIST"] = ",".join(part.strip() for part in whitelist.split(",") if part.strip())
+    else:
+        normalized["SUB2API_MODEL_WHITELIST"] = ""
+
+    return normalized
+
+
+def _sync_runtime_globals():
+    global API_KEY
+
+    API_KEY = os.environ.get("API_KEY", "")
+
+    auto_check_config = globals().get("_auto_check_config")
+    auto_check_restart = globals().get("_auto_check_restart")
+    if auto_check_config is None:
+        return
+
+    try:
+        from autoteam.config import (
+            AUTO_CHECK_ADD_PHONE_MAX_RETRIES,
+            AUTO_CHECK_INTERVAL,
+            AUTO_CHECK_MIN_LOW,
+            AUTO_CHECK_RETRY_ADD_PHONE,
+            AUTO_CHECK_TARGET_SEATS,
+            AUTO_CHECK_THRESHOLD,
+        )
+
+        auto_check_config["interval"] = AUTO_CHECK_INTERVAL
+        auto_check_config["target_seats"] = AUTO_CHECK_TARGET_SEATS
+        auto_check_config["threshold"] = AUTO_CHECK_THRESHOLD
+        auto_check_config["min_low"] = AUTO_CHECK_MIN_LOW
+        auto_check_config["retry_add_phone"] = AUTO_CHECK_RETRY_ADD_PHONE
+        auto_check_config["add_phone_max_retries"] = AUTO_CHECK_ADD_PHONE_MAX_RETRIES
+        if auto_check_restart is not None:
+            auto_check_restart.set()
+    except Exception:
+        pass
+
+
+def _apply_runtime_env_file_values(values: dict[str, str]):
+    for key in _ALL_RUNTIME_ENV_KEYS:
+        if key in values:
+            value = values[key]
+            if value:
+                os.environ[key] = value
+            else:
+                os.environ.pop(key, None)
+            continue
+
+        base_value = _RUNTIME_ENV_BASE.get(key)
+        if base_value:
+            os.environ[key] = base_value
+        else:
+            os.environ.pop(key, None)
+
+
+def _sync_runtime_env_reload_state():
+    with _runtime_env_reload_lock:
+        _runtime_env_reload_state["signature"] = _runtime_env_file_signature()
+
+
+def _maybe_reload_runtime_config_from_env_file(*, force: bool = False):
+    signature = _runtime_env_file_signature()
+
+    with _runtime_env_reload_lock:
+        previous_signature = _runtime_env_reload_state.get("signature")
+        if not force and signature == previous_signature:
+            return False
+
+        previous_env = {key: os.environ.get(key) for key in _ALL_RUNTIME_ENV_KEYS}
+        try:
+            content = _read_runtime_env_file_text()
+            values = _load_present_env_values_from_source(content, _ALL_RUNTIME_ENV_KEYS)
+            _apply_runtime_env_file_values(values)
+            _reload_runtime_config_modules()
+            _sync_runtime_globals()
+            _runtime_env_reload_state["signature"] = signature
+        except Exception:
+            _restore_runtime_env(previous_env)
+            _reload_runtime_config_modules()
+            _sync_runtime_globals()
+            raise
+
+    if previous_signature is not None and signature != previous_signature:
+        logger.info("[配置] 检测到 .env 变更，已自动热加载")
+    return True
+
+
+def _verify_runtime_integrations(
+    previous_env: dict[str, str | None] | None = None, *, env: dict[str, object] | None = None
+):
+    from autoteam.mail_provider import (
+        get_default_mail_service,
+        get_mail_provider_name,
+        get_mail_provider_prompt,
+        get_mail_service_display_name,
+        get_mail_service_missing_fields,
+        get_mail_services,
+        normalize_mail_services,
+    )
+    from autoteam.setup_wizard import _verify_cpa, _verify_mail_provider, _verify_mail_service, _verify_sub2api
+
+    errors = []
+    runtime_env = dict(env or os.environ)
+    previous = previous_env or {}
+    mail_keys = (
+        "MAIL_PROVIDER",
+        "MAIL_SERVICES_JSON",
+        "MAIL_SERVICE_DEFAULT",
+        "CLOUDMAIL_BASE_URL",
+        "CLOUDMAIL_EMAIL",
+        "CLOUDMAIL_PASSWORD",
+        "CLOUDMAIL_DOMAIN",
+        "CF_TEMP_EMAIL_BASE_URL",
+        "CF_TEMP_EMAIL_ADMIN_PASSWORD",
+        "CF_TEMP_EMAIL_DOMAIN",
+    )
+    cpa_keys = ("SYNC_TARGET_CPA", "CPA_URL", "CPA_KEY")
+    sub2api_keys = ("SYNC_TARGET_SUB2API", "SUB2API_URL", "SUB2API_EMAIL", "SUB2API_PASSWORD")
+
+    def _changed(keys: tuple[str, ...]) -> bool:
+        if previous_env is None:
+            return True
+        for key in keys:
+            before = "" if previous.get(key) is None else str(previous.get(key))
+            after = "" if runtime_env.get(key) is None else str(runtime_env.get(key))
+            if before != after:
+                return True
+        return False
+
+    cpa_values = [runtime_env.get(key, "") for key in cpa_keys[1:]]
+    sub2api_values = [runtime_env.get(key, "") for key in sub2api_keys[1:]]
+    sync_states = _effective_sync_target_states(runtime_env)
+
+    if _changed(mail_keys):
+        raw_structured_services = normalize_mail_services(runtime_env.get("MAIL_SERVICES_JSON"))
+        if raw_structured_services:
+            default_service = get_default_mail_service(runtime_env, services=raw_structured_services)
+            if not default_service:
+                errors.append("邮箱服务缺少默认服务")
+            for service in raw_structured_services:
+                missing_fields = get_mail_service_missing_fields(service)
+                label = get_mail_service_display_name(service)
+                if missing_fields:
+                    errors.append(f"{label} 缺少配置: {_format_mail_service_missing_fields(missing_fields)}")
+                    continue
+                if not _verify_mail_service(service):
+                    errors.append(f"{label} 连接失败")
+        else:
+            mail_services = get_mail_services(runtime_env)
+            if mail_services:
+                provider = get_mail_provider_name(runtime_env)
+                if not _verify_mail_provider(provider):
+                    errors.append(f"{get_mail_provider_prompt(provider)} 连接失败")
+
+    if _changed(cpa_keys) and sync_states.get("cpa") and all(cpa_values) and not _verify_cpa():
+        errors.append("CPA 连接失败")
+    if _changed(sub2api_keys) and sync_states.get("sub2api") and all(sub2api_values) and not _verify_sub2api():
+        errors.append("Sub2API 连接失败")
+    if errors:
+        api_key = ""
+        if previous_env:
+            api_key = previous_env.get("API_KEY", "") or ""
+        return JSONResponse(status_code=400, content={"message": "、".join(errors), "api_key": api_key})
+    return None
+
+
+def _save_runtime_config(data: dict[str, str]):
+    """保存运行时配置到 .env，并在当前进程立即生效。"""
+    import secrets as _secrets
+
+    from autoteam.mail_provider import (
+        get_default_mail_service,
+        get_mail_service_legacy_env_values,
+        normalize_mail_provider,
+        normalize_mail_services,
+        serialize_mail_services,
+    )
+    from autoteam.setup_wizard import REQUIRED_CONFIGS, _write_env
+
+    env_keys = [key for key, _prompt, _default, _optional in REQUIRED_CONFIGS]
+    existing = {key: os.environ.get(key, "") for key in env_keys}
+    merged = {key: data.get(key, existing.get(key, "")) for key in env_keys}
+    use_structured_mail_services = "mail_services" in data or "mail_service_default" in data
+    normalized_services = normalize_mail_services(
+        data.get("mail_services") if use_structured_mail_services else merged.get("MAIL_SERVICES_JSON")
+    )
+
+    default_service_id = ""
+    if normalized_services:
+        requested_default = str(
+            data.get("mail_service_default")
+            if use_structured_mail_services
+            else merged.get("MAIL_SERVICE_DEFAULT") or existing.get("MAIL_SERVICE_DEFAULT") or ""
+        ).strip()
+        service_ids = {str(item.get("id") or "") for item in normalized_services}
+        default_service_id = (
+            requested_default if requested_default in service_ids else str(normalized_services[0].get("id") or "")
+        )
+
+    if use_structured_mail_services or normalized_services:
+        merged["MAIL_SERVICES_JSON"] = serialize_mail_services(normalized_services)
+        merged["MAIL_SERVICE_DEFAULT"] = default_service_id
+
+        default_service = get_default_mail_service(
+            {
+                **existing,
+                **merged,
+                "MAIL_SERVICES_JSON": merged["MAIL_SERVICES_JSON"],
+                "MAIL_SERVICE_DEFAULT": default_service_id,
+            },
+            services=normalized_services,
+        )
+        if default_service:
+            merged.update(get_mail_service_legacy_env_values(default_service))
+        else:
+            merged["MAIL_PROVIDER"] = ""
+            merged["CLOUDMAIL_BASE_URL"] = ""
+            merged["CLOUDMAIL_EMAIL"] = ""
+            merged["CLOUDMAIL_PASSWORD"] = ""
+            merged["CLOUDMAIL_DOMAIN"] = ""
+            merged["CF_TEMP_EMAIL_BASE_URL"] = ""
+            merged["CF_TEMP_EMAIL_ADMIN_PASSWORD"] = ""
+            merged["CF_TEMP_EMAIL_DOMAIN"] = ""
+    else:
+        merged["MAIL_PROVIDER"] = normalize_mail_provider(merged.get("MAIL_PROVIDER") or existing.get("MAIL_PROVIDER"))
+
+    if not merged.get("API_KEY"):
+        merged["API_KEY"] = _secrets.token_urlsafe(24)
+
+    missing = _validate_runtime_required_values(merged)
+    if missing:
+        return JSONResponse(
+            status_code=400,
+            content={"message": "缺少必填项: " + "、".join(missing)},
+        )
+
+    try:
+        merged = _validate_runtime_optional_values(merged)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"message": str(exc)})
+
+    previous_env = {key: os.environ.get(key) for key in env_keys}
+    try:
+        for key, value in merged.items():
+            os.environ[key] = value
+        _reload_runtime_config_modules()
+
+        verify_result = _verify_runtime_integrations(previous_env, env=merged)
+        if verify_result:
+            _restore_runtime_env(previous_env)
+            _reload_runtime_config_modules()
+            return verify_result
+
+        for key, value in merged.items():
+            if value or key in _RUNTIME_CONFIG_CLEARABLE_FIELDS:
+                _write_env(key, value)
+
+        _sync_runtime_env_reload_state()
+        _sync_runtime_globals()
+        return {"message": "配置保存成功", "api_key": API_KEY, "configured": True}
+    except Exception:
+        _restore_runtime_env(previous_env)
+        _reload_runtime_config_modules()
+        raise
+
+
+@app.get("/api/setup/status")
+def get_setup_status():
+    """检查配置是否完整"""
+    from autoteam.setup_wizard import STARTUP_REQUIRED_CONFIGS
+
+    return _collect_config_fields(configs=STARTUP_REQUIRED_CONFIGS)
 
 
 @app.post("/api/setup/save")
 def post_setup_save(config: SetupConfig):
     """保存配置到 .env 并验证连通性"""
-    import secrets as _secrets
+    return _save_runtime_config(config.model_dump(exclude_unset=True))
 
-    from autoteam.setup_wizard import REQUIRED_CONFIGS, _write_env
 
-    data = config.model_dump()
-    defaults = {key: default for key, _prompt, default, _optional in REQUIRED_CONFIGS}
-    if not data.get("CPA_URL"):
-        data["CPA_URL"] = defaults.get("CPA_URL", "http://127.0.0.1:8317")
-    if not data.get("API_KEY"):
-        data["API_KEY"] = _secrets.token_urlsafe(24)
+@app.get("/api/config/runtime")
+def get_runtime_config():
+    """获取当前运行时配置，供登录后的设置面板编辑。"""
+    return _collect_config_fields(include_values=True)
 
-    clearable_fields = {"PLAYWRIGHT_PROXY_URL", "PLAYWRIGHT_PROXY_BYPASS"}
-    for key, value in data.items():
-        if value or key in clearable_fields:
-            _write_env(key, value)
-            os.environ[key] = value
 
-    # 重新加载模块
-    import importlib
+@app.get("/api/config/source")
+def get_runtime_config_source():
+    """获取 .env 源文件内容。"""
+    content, path = _read_runtime_source_text()
+    return {"path": path, "content": content}
 
-    import autoteam.config
 
-    importlib.reload(autoteam.config)
+@app.put("/api/config/runtime")
+def put_runtime_config(config: SetupConfig):
+    """登录后修改 CloudMail / CPA / Sub2API / 代理等运行时配置。"""
+    return _save_runtime_config(config.model_dump(exclude_unset=True))
+
+
+@app.put("/api/config/source")
+def put_runtime_config_source(config: SourceConfig):
+    """保存 .env 源文件内容，并立即应用到运行时。"""
+    env_keys = list(_ALL_RUNTIME_ENV_KEYS)
+    previous_env = {key: os.environ.get(key) for key in env_keys}
+    source_path = None
+    previous_exists = False
+    previous_content = ""
+
     try:
-        import autoteam.cloudmail
+        current_content, source_path = _read_runtime_source_text()
+        previous_content = current_content
+        from autoteam.setup_wizard import ENV_FILE
 
-        importlib.reload(autoteam.cloudmail)
+        previous_exists = ENV_FILE.exists()
+
+        _write_runtime_source_text(config.content)
+
+        loaded_values = _load_env_values_from_source(config.content, env_keys)
+        missing = _validate_runtime_required_values(loaded_values)
+        if missing:
+            _restore_runtime_source_text(previous_exists, previous_content)
+            _restore_runtime_env(previous_env)
+            _reload_runtime_config_modules()
+            return JSONResponse(status_code=400, content={"message": "缺少必填项: " + "、".join(missing)})
+
+        try:
+            loaded_values = _validate_runtime_optional_values(loaded_values)
+        except ValueError as exc:
+            _restore_runtime_source_text(previous_exists, previous_content)
+            _restore_runtime_env(previous_env)
+            _reload_runtime_config_modules()
+            return JSONResponse(status_code=400, content={"message": str(exc)})
+
+        for key in env_keys:
+            if loaded_values.get(key):
+                os.environ[key] = loaded_values[key]
+            else:
+                os.environ.pop(key, None)
+
+        _reload_runtime_config_modules()
+        verify_result = _verify_runtime_integrations(previous_env, env=loaded_values)
+        if verify_result:
+            _restore_runtime_source_text(previous_exists, previous_content)
+            _restore_runtime_env(previous_env)
+            _reload_runtime_config_modules()
+            return verify_result
+
+        _sync_runtime_env_reload_state()
+        _sync_runtime_globals()
+        return {
+            "message": "源文件保存成功",
+            "api_key": API_KEY,
+            "configured": True,
+            "path": source_path,
+        }
     except Exception:
-        pass
-
-    # 验证连通性
-    errors = []
-    from autoteam.setup_wizard import _verify_cloudmail, _verify_cpa
-
-    if not _verify_cloudmail():
-        errors.append("CloudMail 连接失败")
-    if not _verify_cpa():
-        errors.append("CPA 连接失败")
-
-    if errors:
-        return JSONResponse(status_code=400, content={"message": "、".join(errors), "api_key": data["API_KEY"]})
-
-    # 更新运行时 API_KEY
-    global API_KEY
-    API_KEY = data["API_KEY"]
-
-    return {"message": "配置保存成功", "api_key": data["API_KEY"], "configured": True}
+        _restore_runtime_source_text(previous_exists, previous_content)
+        _restore_runtime_env(previous_env)
+        _reload_runtime_config_modules()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +1022,28 @@ _main_codex_step: str | None = None
 _main_codex_action: str | None = None
 _manual_account_flow = None
 MAX_TASK_HISTORY = 50
+_TASK_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+
+
+class TaskCancelledError(RuntimeError):
+    """后台任务被用户请求终止。"""
+
+
+def _get_task_cancel_message(task: dict | None) -> str:
+    if not task:
+        return "任务已终止"
+    return task.get("cancel_message") or "任务已终止"
+
+
+def is_task_cancel_requested(task_id: str | None = None) -> bool:
+    task = _tasks.get(task_id or _current_task_id or "")
+    return bool(task and task.get("cancel_requested"))
+
+
+def ensure_current_task_not_cancelled(task_id: str | None = None):
+    task = _tasks.get(task_id or _current_task_id or "")
+    if task and task.get("cancel_requested"):
+        raise TaskCancelledError(_get_task_cancel_message(task))
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +1059,7 @@ class _PlaywrightExecutor:
     def __init__(self):
         self._queue: _queue.Queue = _queue.Queue()
         self._thread: threading.Thread | None = None
+        self._broken_reason: str | None = None
 
     def _worker(self):
         while True:
@@ -192,17 +1075,26 @@ class _PlaywrightExecutor:
                 result_event.set()
 
     def ensure_started(self):
+        if self._broken_reason:
+            raise RuntimeError(self._broken_reason)
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._worker, daemon=True)
             self._thread.start()
 
-    def run(self, func, *args, **kwargs):
+    def run(self, func, *args, timeout_seconds=300, **kwargs):
         """在专用线程中执行函数，阻塞等待结果"""
         self.ensure_started()
         result_event = threading.Event()
         result_holder: dict = {}
         self._queue.put((func, args, kwargs, result_event, result_holder))
-        result_event.wait(timeout=300)  # 最长等 5 分钟
+        if not result_event.wait(timeout=max(1, timeout_seconds)):
+            func_name = getattr(func, "__name__", repr(func))
+            self._broken_reason = (
+                f"Playwright 专用线程执行超时（>{timeout_seconds}s）: {func_name}；"
+                "为避免浏览器进程继续堆积，已拒绝后续专用线程任务，请重启服务"
+            )
+            logger.error("[API] %s", self._broken_reason)
+            raise TimeoutError(self._broken_reason)
         if "error" in result_holder:
             raise result_holder["error"]
         return result_holder.get("result")
@@ -211,7 +1103,12 @@ class _PlaywrightExecutor:
         if self._thread and self._thread.is_alive():
             self._queue.put(None)
             self._thread.join(timeout=5)
-            self._thread = None
+            if self._thread.is_alive():
+                logger.warning("[API] Playwright 专用线程在停止时仍未退出")
+            else:
+                self._thread = None
+                self._queue = _queue.Queue()
+                self._broken_reason = None
 
 
 _pw_executor = _PlaywrightExecutor()
@@ -290,7 +1187,7 @@ def _prune_tasks():
         return
     sorted_ids = sorted(_tasks, key=lambda k: _tasks[k]["created_at"])
     for tid in sorted_ids[: len(_tasks) - MAX_TASK_HISTORY]:
-        if _tasks[tid]["status"] in ("completed", "failed"):
+        if _tasks[tid]["status"] in _TASK_TERMINAL_STATUSES:
             del _tasks[tid]
 
 
@@ -301,13 +1198,18 @@ def _run_task(task_id: str, func, *args, **kwargs):
 
     _playwright_lock.acquire()
     _current_task_id = task_id
-    task["status"] = "running"
     task["started_at"] = time.time()
+    task["status"] = "cancelling" if task.get("cancel_requested") else "running"
 
     try:
+        ensure_current_task_not_cancelled(task_id)
         result = func(*args, **kwargs)
         task["status"] = "completed"
         task["result"] = result
+    except TaskCancelledError as e:
+        task["status"] = "cancelled"
+        task["error"] = str(e)
+        logger.warning("[API] 任务 %s 已终止: %s", task_id[:8], e)
     except Exception as e:
         task["status"] = "failed"
         task["error"] = str(e)
@@ -335,6 +1237,9 @@ def _start_task(command: str, func, params: dict, *args, **kwargs) -> dict:
         "finished_at": None,
         "result": None,
         "error": None,
+        "cancel_requested": False,
+        "cancel_requested_at": None,
+        "cancel_message": "任务已终止",
     }
     _tasks[task_id] = task
     _prune_tasks()
@@ -430,8 +1335,12 @@ def _resolve_status_auth_file(acc: dict) -> str:
 
 
 def _display_account_status(acc: dict, quota_snapshot: dict | None = None) -> str:
+    from autoteam.accounts import is_account_disabled
+
     status = acc.get("status", "")
     if not _is_main_account_email(acc.get("email")):
+        if is_account_disabled(acc):
+            return "disabled"
         return status
 
     quota_status = _quota_snapshot_status(quota_snapshot) or _quota_snapshot_status(acc.get("last_quota"))
@@ -443,8 +1352,9 @@ def _display_account_status(acc: dict, quota_snapshot: dict | None = None) -> st
 
 def _sanitize_account(acc: dict, quota_snapshot: dict | None = None) -> dict:
     """脱敏账号信息（去掉 password 等敏感字段）"""
-    sanitized = {k: v for k, v in acc.items() if k not in ("password", "cloudmail_account_id")}
+    sanitized = {k: v for k, v in acc.items() if k not in ("password", "cloudmail_account_id", "mail_account_id")}
     sanitized["is_main_account"] = _is_main_account_email(acc.get("email"))
+    sanitized["raw_status"] = acc.get("status", "")
     sanitized["status"] = _display_account_status(acc, quota_snapshot)
     return sanitized
 
@@ -534,7 +1444,7 @@ def _finish_main_codex_flow():
         if _playwright_lock.locked():
             _playwright_lock.release()
 
-    message = "主号 Codex 已同步到 CPA" if action == "sync" else "主号 Codex 已登录"
+    message = "主号 Codex 已同步到已启用远端" if action == "sync" else "主号 Codex 已登录"
     return {
         "status": "completed",
         "message": message,
@@ -822,7 +1732,7 @@ def post_admin_logout():
 
 @app.post("/api/main-codex/start")
 def post_main_codex_start():
-    """开始主号 Codex 登录并同步到 CPA。"""
+    """开始主号 Codex 登录并同步到已启用远端。"""
     global _main_codex_flow, _main_codex_step, _main_codex_action
 
     if _main_codex_flow:
@@ -836,15 +1746,17 @@ def post_main_codex_start():
         if _playwright_lock.locked():
             _playwright_lock.release()
 
+    _require_sync_target_configs("同步主号 Codex")
+
     from autoteam.codex_auth import get_saved_main_auth_file
-    from autoteam.cpa_sync import sync_main_codex_to_cpa
+    from autoteam.sync_targets import sync_main_codex_to_configured_targets
 
     saved_auth_file = get_saved_main_auth_file()
     if saved_auth_file:
-        sync_main_codex_to_cpa(saved_auth_file)
+        sync_main_codex_to_configured_targets(saved_auth_file)
         return {
             "status": "completed",
-            "message": "主号 Codex 已同步到 CPA",
+            "message": "主号 Codex 已同步到已启用远端",
             "codex": _main_codex_status(),
             "info": {"auth_file": saved_auth_file},
         }
@@ -976,16 +1888,56 @@ def post_main_codex_cancel():
     return {"message": "主号 Codex 登录已取消", "codex": _main_codex_status()}
 
 
+def _delete_main_codex_from_enabled_targets():
+    from autoteam.sync_targets import (
+        delete_main_codex_from_configured_targets,
+        describe_sync_targets,
+        get_enabled_sync_targets,
+    )
+
+    _require_sync_target_configs("删除主号 Codex 远端文件")
+
+    env = _current_runtime_env()
+    enabled_targets = get_enabled_sync_targets(env)
+    results = delete_main_codex_from_configured_targets()
+    deleted: list[str] = []
+    total_count = 0
+    failed_targets: list[str] = []
+
+    for target in enabled_targets:
+        target_result = results.get(target) or {}
+        target_deleted = [str(item) for item in (target_result.get("deleted") or [])]
+        deleted.extend(target_deleted)
+        if str(target_result.get("error") or "").strip():
+            failed_targets.append(target)
+
+        try:
+            target_count = int(target_result.get("count", len(target_deleted)) or 0)
+        except (TypeError, ValueError):
+            target_count = len(target_deleted)
+        total_count += target_count
+
+    target_label = describe_sync_targets(enabled_targets)
+    message = f"已从 {target_label} 删除 {total_count} 个主号认证文件"
+    if failed_targets:
+        message += f"（{describe_sync_targets(failed_targets)} 清理失败，详情见 results）"
+    return {
+        "message": message,
+        "deleted": deleted,
+        "results": results,
+    }
+
+
+@app.post("/api/main-codex/delete-remote-files")
+def post_main_codex_delete_remote_files():
+    """删除已启用远端中已上传的主号 Codex 认证文件。"""
+    return _delete_main_codex_from_enabled_targets()
+
+
 @app.post("/api/main-codex/delete-cpa")
 def post_main_codex_delete_cpa():
-    """删除 CPA 中已上传的主号 Codex 认证文件。"""
-    from autoteam.cpa_sync import delete_main_codex_from_cpa
-
-    result = delete_main_codex_from_cpa()
-    return {
-        "message": f"已从 CPA 删除 {result['count']} 个主号认证文件",
-        "deleted": result["deleted"],
-    }
+    """兼容旧接口：删除已启用远端中的主号 Codex 认证文件。"""
+    return _delete_main_codex_from_enabled_targets()
 
 
 @app.post("/api/manual-account/start")
@@ -1143,13 +2095,135 @@ def delete_account(email: str):
             raise HTTPException(status_code=404, detail="账号不存在")
 
         cleanup = _pw_executor.run(delete_managed_account, email)
+        message = "账号删除完成"
+        remote_errors = cleanup.get("remote_errors") or {}
+        if remote_errors:
+            from autoteam.sync_targets import describe_sync_targets
+
+            message = (
+                f"账号删除完成（{describe_sync_targets(list(remote_errors))} 远端清理失败，"
+                "详情见 cleanup.remote_errors）"
+            )
         return {
-            "message": "账号删除完成",
+            "message": message,
             "deleted_email": email,
             "cleanup": cleanup,
         }
     finally:
         _playwright_lock.release()
+
+
+def _toggle_account_disabled(email: str, disabled: bool):
+    from autoteam.accounts import find_account, load_accounts, update_account
+
+    email = email.strip().lower()
+    if _is_main_account_email(email):
+        raise HTTPException(status_code=400, detail="主号不允许禁用或启用")
+
+    accounts = load_accounts()
+    acc = find_account(accounts, email)
+    if not acc:
+        raise HTTPException(status_code=404, detail="账号不存在")
+
+    update_account(email, disabled=disabled)
+    refreshed = find_account(load_accounts(), email)
+    return {
+        "message": f"已{'禁用' if disabled else '启用'} {email}",
+        "email": email,
+        "disabled": bool(disabled),
+        "account": _sanitize_account(refreshed or {**acc, "disabled": disabled}),
+    }
+
+
+def _toggle_accounts_disabled(emails: list[str], disabled: bool):
+    from autoteam.accounts import load_accounts, save_accounts
+
+    normalized_emails = []
+    seen = set()
+    for value in emails or []:
+        email = _normalized_email(value)
+        if not email or email in seen:
+            continue
+        seen.add(email)
+        normalized_emails.append(email)
+
+    if not normalized_emails:
+        raise HTTPException(status_code=400, detail="请至少提供一个有效邮箱")
+
+    accounts = load_accounts()
+    by_email = {(_normalized_email(acc.get("email"))): acc for acc in accounts if acc.get("email")}
+
+    updated = []
+    unchanged = []
+    missing = []
+    skipped_main = []
+
+    for email in normalized_emails:
+        if _is_main_account_email(email):
+            skipped_main.append(email)
+            continue
+        acc = by_email.get(email)
+        if not acc:
+            missing.append(email)
+            continue
+        if bool(acc.get("disabled", False)) == bool(disabled):
+            unchanged.append(email)
+            continue
+        acc["disabled"] = bool(disabled)
+        updated.append(email)
+
+    if updated:
+        save_accounts(accounts)
+        accounts = load_accounts()
+        by_email = {(_normalized_email(acc.get("email"))): acc for acc in accounts if acc.get("email")}
+
+    action = "禁用" if disabled else "启用"
+    parts = [f"已{action} {len(updated)} 个账号"]
+    if unchanged:
+        parts.append(f"{len(unchanged)} 个已是目标状态")
+    if skipped_main:
+        parts.append(f"跳过主号 {len(skipped_main)} 个")
+    if missing:
+        parts.append(f"未找到 {len(missing)} 个")
+
+    return {
+        "message": "，".join(parts),
+        "disabled": bool(disabled),
+        "updated_count": len(updated),
+        "updated_emails": updated,
+        "unchanged_emails": unchanged,
+        "skipped_main_accounts": skipped_main,
+        "missing_emails": missing,
+        "accounts": [_sanitize_account(by_email[email]) for email in updated if email in by_email],
+    }
+
+
+class BulkAccountDisableParams(BaseModel):
+    emails: list[str]
+
+
+@app.post("/api/accounts/bulk/disable")
+def post_bulk_disable_accounts(params: BulkAccountDisableParams):
+    """批量禁用账号：保留本地记录，但自动轮转/巡检/同步会跳过这些账号。"""
+    return _toggle_accounts_disabled(params.emails, True)
+
+
+@app.post("/api/accounts/bulk/enable")
+def post_bulk_enable_accounts(params: BulkAccountDisableParams):
+    """批量启用账号：恢复这些账号参与自动轮转/巡检/同步。"""
+    return _toggle_accounts_disabled(params.emails, False)
+
+
+@app.post("/api/accounts/{email}/disable")
+def post_disable_account(email: str):
+    """禁用账号：保留本地记录，但自动轮转/巡检/同步会跳过该账号。"""
+    return _toggle_account_disabled(email, True)
+
+
+@app.post("/api/accounts/{email}/enable")
+def post_enable_account(email: str):
+    """启用账号：恢复参与自动轮转/巡检/同步。"""
+    return _toggle_account_disabled(email, False)
 
 
 @app.post("/api/accounts/{email}/kick")
@@ -1169,8 +2243,8 @@ def post_kick_account(email: str):
         acc = find_account(accounts, email)
         if not acc:
             raise HTTPException(status_code=404, detail="账号不存在")
-        if acc["status"] != "active":
-            raise HTTPException(status_code=400, detail=f"账号状态为 {acc['status']}，不是 active")
+        if acc["status"] not in ("active", "auth_pending", "exhausted"):
+            raise HTTPException(status_code=400, detail=f"账号状态为 {acc['status']}，当前不在 Team 占位状态")
 
         def _do_kick():
             return _run_with_chatgpt_session(lambda chatgpt: remove_from_team(chatgpt, email))
@@ -1200,10 +2274,11 @@ def post_account_login(params: LoginAccountParams):
     acc = find_account(accounts, email)
     if not acc:
         raise HTTPException(status_code=404, detail="账号不存在")
+    _require_account_mail_configs(acc, "登录账号")
+    _require_sync_target_configs("登录账号")
 
     def _run():
         from autoteam.accounts import STATUS_ACTIVE, update_account
-        from autoteam.cloudmail import CloudMailClient
         from autoteam.codex_auth import (
             check_codex_quota,
             login_codex_via_browser,
@@ -1211,15 +2286,19 @@ def post_account_login(params: LoginAccountParams):
             quota_result_resets_at,
             save_auth_file,
         )
+        from autoteam.mail_provider import get_mail_client_for_account
 
-        mail_client = CloudMailClient()
+        mail_client = get_mail_client_for_account(acc)
         mail_client.login()
         bundle = login_codex_via_browser(email, acc.get("password", ""), mail_client=mail_client)
         if bundle:
+            plan_type = str(bundle.get("plan_type") or "").lower()
+            if plan_type != "team":
+                raise RuntimeError(f"登录后 plan={plan_type or 'unknown'}，未进入 Team workspace")
             auth_file = save_auth_file(bundle)
             update_account(email, auth_file=auth_file)
             # 登录成功且是 team plan，自动标记为 active
-            if bundle.get("plan_type") == "team":
+            if plan_type == "team":
                 update_account(email, status=STATUS_ACTIVE, last_active_at=time.time())
                 # 查一下额度并保存快照
                 token = bundle.get("access_token")
@@ -1237,8 +2316,8 @@ def post_account_login(params: LoginAccountParams):
                             quota_exhausted_at=time.time(),
                             quota_resets_at=quota_result_resets_at(info) or int(time.time() + 18000),
                         )
-            # 同步到 CPA
-            from autoteam.cpa_sync import sync_to_cpa
+            # 同步到已启用远端
+            from autoteam.sync_targets import sync_to_configured_targets as sync_to_cpa
 
             sync_to_cpa()
             return {"email": email, "plan": bundle.get("plan_type"), "auth_file": auth_file}
@@ -1251,14 +2330,24 @@ def post_account_login(params: LoginAccountParams):
 @app.get("/api/status")
 def get_status():
     """获取所有账号状态 + active 账号实时额度"""
-    from autoteam.accounts import STATUS_ACTIVE, STATUS_EXHAUSTED, STATUS_PENDING, STATUS_STANDBY, load_accounts
+    from autoteam.accounts import (
+        STATUS_ACTIVE,
+        STATUS_AUTH_PENDING,
+        STATUS_EXHAUSTED,
+        STATUS_PENDING,
+        STATUS_STANDBY,
+        is_account_disabled,
+        load_accounts,
+    )
     from autoteam.codex_auth import check_codex_quota, quota_result_quota_info
 
     accounts = load_accounts()
     quota_cache = {}
 
     for acc in accounts:
-        if acc["status"] != STATUS_ACTIVE and not _is_main_account_email(acc.get("email")):
+        if not _is_main_account_email(acc.get("email")) and is_account_disabled(acc):
+            continue
+        if acc["status"] not in (STATUS_ACTIVE, STATUS_AUTH_PENDING) and not _is_main_account_email(acc.get("email")):
             continue
 
         auth_file = _resolve_status_auth_file(acc)
@@ -1283,9 +2372,11 @@ def get_status():
 
     summary = {
         "active": sum(1 for a in sanitized_accounts if a["status"] == STATUS_ACTIVE),
+        "auth_pending": sum(1 for a in sanitized_accounts if a["status"] == STATUS_AUTH_PENDING),
         "standby": sum(1 for a in sanitized_accounts if a["status"] == STATUS_STANDBY),
         "exhausted": sum(1 for a in sanitized_accounts if a["status"] == STATUS_EXHAUSTED),
         "pending": sum(1 for a in sanitized_accounts if a["status"] == STATUS_PENDING),
+        "disabled": sum(1 for a in sanitized_accounts if a["status"] == "disabled"),
         "total": len(sanitized_accounts),
     }
 
@@ -1298,16 +2389,20 @@ def get_status():
 
 @app.post("/api/sync")
 def post_sync():
-    """同步认证文件到 CPA"""
-    from autoteam.cpa_sync import sync_to_cpa
+    """同步认证文件到已启用远端。"""
+    from autoteam.sync_targets import describe_sync_targets, get_enabled_sync_targets, sync_to_configured_targets
 
-    sync_to_cpa()
-    return {"message": "同步完成"}
+    _require_sync_target_configs("同步远端")
+    targets = get_enabled_sync_targets()
+    result = sync_to_configured_targets()
+    return {"message": f"已同步到 {describe_sync_targets(targets)}", "result": result}
 
 
 @app.post("/api/sync/from-cpa")
 def post_sync_from_cpa():
     """从 CPA 反向同步认证文件到本地。"""
+    _require_cpa_configs("拉取 CPA")
+
     from autoteam.cpa_sync import sync_from_cpa
 
     result = sync_from_cpa()
@@ -1496,13 +2591,15 @@ def get_logs(limit: int = 100, since: float = 0):
 
 @app.post("/api/sync/main-codex")
 def post_sync_main_codex():
-    """兼容旧接口：开始主号 Codex 登录并同步到 CPA。"""
+    """兼容旧接口：开始主号 Codex 登录并同步到已启用远端。"""
     return post_main_codex_start()
 
 
 @app.get("/api/cpa/files")
 def get_cpa_files():
     """获取 CPA 中的认证文件列表"""
+    _require_cpa_configs("查看 CPA 文件")
+
     from autoteam.cpa_sync import list_cpa_files
 
     return list_cpa_files()
@@ -1519,7 +2616,7 @@ def post_check():
     from autoteam.manager import cmd_check
 
     def _run():
-        exhausted = cmd_check()
+        exhausted = cmd_check(force_auth_repair=True)
         return {"exhausted": [a["email"] for a in exhausted]}
 
     task = _start_task("check", _run, {})
@@ -1529,15 +2626,24 @@ def post_check():
 @app.post("/api/tasks/rotate", status_code=202)
 def post_rotate(params: TaskParams = TaskParams()):
     """智能轮转（后台执行）"""
+    _require_pool_operation_configs("智能轮转")
+
     from autoteam.manager import cmd_rotate
 
-    task = _start_task("rotate", cmd_rotate, {"target": params.target}, params.target)
+    task = _start_task(
+        "rotate",
+        lambda target: cmd_rotate(target, force_auth_repair=True),
+        {"target": params.target},
+        params.target,
+    )
     return task
 
 
 @app.post("/api/tasks/add", status_code=202)
 def post_add():
     """添加新账号（后台执行）"""
+    _require_pool_operation_configs("添加新账号")
+
     from autoteam.manager import cmd_add
 
     task = _start_task("add", cmd_add, {})
@@ -1547,6 +2653,8 @@ def post_add():
 @app.post("/api/tasks/fill", status_code=202)
 def post_fill(params: TaskParams = TaskParams()):
     """补满 Team 成员（后台执行）"""
+    _require_pool_operation_configs("补满 Team 成员")
+
     from autoteam.manager import cmd_fill
 
     task = _start_task("fill", cmd_fill, {"target": params.target}, params.target)
@@ -1559,6 +2667,15 @@ def post_cleanup(params: CleanupParams = CleanupParams()):
     from autoteam.manager import cmd_cleanup
 
     task = _start_task("cleanup", cmd_cleanup, {"max_seats": params.max_seats}, params.max_seats)
+    return task
+
+
+@app.post("/api/tasks/reset-quota", status_code=202)
+def post_reset_quota():
+    """清空本地额度恢复记录，并恢复 exhausted 账号为可检查状态（后台执行）"""
+    from autoteam.manager import cmd_reset_quota_recovery
+
+    task = _start_task("reset-quota", cmd_reset_quota_recovery, {})
     return task
 
 
@@ -1578,15 +2695,55 @@ def get_task(task_id: str):
     return task
 
 
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel_task(task_id: str):
+    """请求终止后台任务。"""
+    task = _tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    if task["status"] in _TASK_TERMINAL_STATUSES:
+        return {
+            "task_id": task_id,
+            "status": task["status"],
+            "message": "任务已结束，无需终止",
+            "task": task,
+        }
+
+    if not task.get("cancel_requested"):
+        task["cancel_requested"] = True
+        task["cancel_requested_at"] = time.time()
+        if task["status"] in ("pending", "running"):
+            task["status"] = "cancelling"
+        task["error"] = "任务终止中"
+        logger.warning("[API] 已请求终止任务 %s (%s)", task_id[:8], task.get("command", "unknown"))
+
+    return {
+        "task_id": task_id,
+        "status": task["status"],
+        "message": "已发送终止请求，任务会在安全检查点停止",
+        "task": task,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 后台自动巡检
 # ---------------------------------------------------------------------------
 
 from autoteam.config import (
+    AUTO_CHECK_ADD_PHONE_MAX_RETRIES as _DEFAULT_ADD_PHONE_MAX_RETRIES,
+)
+from autoteam.config import (
     AUTO_CHECK_INTERVAL as _DEFAULT_INTERVAL,
 )
 from autoteam.config import (
     AUTO_CHECK_MIN_LOW as _DEFAULT_MIN_LOW,
+)
+from autoteam.config import (
+    AUTO_CHECK_RETRY_ADD_PHONE as _DEFAULT_RETRY_ADD_PHONE,
+)
+from autoteam.config import (
+    AUTO_CHECK_TARGET_SEATS as _DEFAULT_TARGET_SEATS,
 )
 from autoteam.config import (
     AUTO_CHECK_THRESHOLD as _DEFAULT_THRESHOLD,
@@ -1595,41 +2752,86 @@ from autoteam.config import (
 # 运行时可修改的巡检配置
 _auto_check_config = {
     "interval": _DEFAULT_INTERVAL,
+    "target_seats": _DEFAULT_TARGET_SEATS,
     "threshold": _DEFAULT_THRESHOLD,
     "min_low": _DEFAULT_MIN_LOW,
+    "retry_add_phone": _DEFAULT_RETRY_ADD_PHONE,
+    "add_phone_max_retries": _DEFAULT_ADD_PHONE_MAX_RETRIES,
 }
 _auto_check_stop = threading.Event()
 _auto_check_restart = threading.Event()  # 配置变更时通知线程重启
 
 
+def _playwright_probe_command(*args: str) -> list[str]:
+    return [sys.executable, "-m", "autoteam.playwright_probe", *args]
+
+
+def _kill_subprocess_group(proc: subprocess.Popen):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _run_playwright_probe(*args: str, timeout_seconds: float = 30):
+    cmd = _playwright_probe_command(*args)
+    env = os.environ.copy()
+    env["AUTOTEAM_PROBE_MODE"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=max(1.0, float(timeout_seconds)))
+    except subprocess.TimeoutExpired as exc:
+        _kill_subprocess_group(proc)
+        try:
+            proc.communicate(timeout=1)
+        except Exception:
+            pass
+        raise TimeoutError(f"Playwright probe timeout: {' '.join(args)}") from exc
+
+    stdout = (stdout or "").strip()
+    stderr = (stderr or "").strip()
+    if proc.returncode != 0:
+        detail = stderr or stdout or f"exit={proc.returncode}"
+        raise RuntimeError(detail)
+
+    if not stdout:
+        return {}
+    return _parse_playwright_probe_stdout(stdout)
+
+
+def _parse_playwright_probe_stdout(stdout: str):
+    text = (stdout or "").strip()
+    if not text:
+        return {}
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if not line.startswith(("{", "[")):
+            continue
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+    return json.loads(text)
+
+
 def _auto_check_team_member_count(timeout_seconds=30, retries=3):
     """查询 Team 实际成员数，供自动巡检的人数兜底判断使用。"""
     for attempt in range(1, max(1, retries) + 1):
-        result_holder: dict[str, object] = {}
-        done = threading.Event()
-
-        def _worker(result_holder=result_holder, done=done):
-            chatgpt = None
-            try:
-                from autoteam.chatgpt_api import ChatGPTTeamAPI
-                from autoteam.manager import get_team_member_count
-
-                chatgpt = ChatGPTTeamAPI()
-                chatgpt.start()
-                result_holder["count"] = get_team_member_count(chatgpt)
-            except Exception as exc:
-                result_holder["error"] = exc
-            finally:
-                try:
-                    if chatgpt and chatgpt.browser:
-                        chatgpt.stop()
-                except Exception:
-                    pass
-                done.set()
-
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-        if not done.wait(timeout=timeout_seconds):
+        try:
+            result = _run_playwright_probe("team-member-count", timeout_seconds=timeout_seconds)
+        except TimeoutError:
             if attempt < retries:
                 logger.warning(
                     "[巡检] 查询 Team 实际成员数超时（>%ss），准备重试第 %d/%d 次",
@@ -1644,13 +2846,12 @@ def _auto_check_team_member_count(timeout_seconds=30, retries=3):
                 retries,
             )
             return -1
-
-        if "error" in result_holder:
-            logger.warning("[巡检] 查询 Team 实际成员数失败: %s", result_holder["error"])
+        except Exception as exc:
+            logger.warning("[巡检] 查询 Team 实际成员数失败: %s", exc)
             return -1
 
         try:
-            return int(result_holder.get("count", -1))
+            return int(result.get("count", -1))
         except Exception:
             return -1
 
@@ -1664,6 +2865,11 @@ def _auto_check_wait(interval_seconds, poll_seconds=0.2):
     deadline = time.monotonic() + interval
 
     while True:
+        try:
+            _maybe_reload_runtime_config_from_env_file()
+        except Exception as exc:
+            logger.warning("[配置] 自动热加载失败: %s", exc)
+
         if _auto_check_restart.is_set():
             _auto_check_restart.clear()
             return "restart"
@@ -1681,16 +2887,109 @@ def _auto_check_wait(interval_seconds, poll_seconds=0.2):
 
 def _auto_check_loop():
     """后台巡检线程：定期检查额度，多个账号低于阈值时自动轮转"""
-    from autoteam.accounts import STATUS_ACTIVE, load_accounts
+    from autoteam.accounts import STATUS_ACTIVE, STATUS_AUTH_PENDING, is_account_disabled, load_accounts
     from autoteam.codex_auth import check_codex_quota
+    from autoteam.manager import (
+        _auth_repair_skip_reason,
+        _count_pool_active_accounts,
+        _pool_active_target,
+        sync_account_states,
+    )
 
-    target_seats = 5
+    def _collect_auto_check_state(accounts, cfg):
+        account_by_email = {
+            (a.get("email") or "").strip().lower(): a for a in accounts if (a.get("email") or "").strip()
+        }
+        local_active_count = _count_pool_active_accounts(accounts, require_auth=True)
+        auth_pending_accounts = [
+            a
+            for a in accounts
+            if a["status"] == STATUS_AUTH_PENDING
+            and not _is_main_account_email(a.get("email"))
+            and not is_account_disabled(a)
+        ]
+        missing_auth_accounts = [
+            a
+            for a in accounts
+            if a["status"] == STATUS_ACTIVE
+            and not _is_main_account_email(a.get("email"))
+            and not is_account_disabled(a)
+            and not (a.get("auth_file") and Path(a["auth_file"]).exists())
+        ]
+        active = [
+            a
+            for a in accounts
+            if a["status"] == STATUS_ACTIVE
+            and not _is_main_account_email(a.get("email"))
+            and not is_account_disabled(a)
+            and a.get("auth_file")
+            and Path(a["auth_file"]).exists()
+        ]
+
+        low_accounts = []
+        auth_problem_accounts = []
+        for acc in active:
+            try:
+                auth_data = json.loads(read_text(Path(acc["auth_file"])))
+                access_token = auth_data.get("access_token")
+                if not access_token:
+                    continue
+                status, info = check_codex_quota(access_token)
+                if status == "ok" and isinstance(info, dict):
+                    remaining = 100 - info.get("primary_pct", 0)
+                    if remaining < cfg["threshold"]:
+                        low_accounts.append((acc["email"], remaining, status, info))
+                elif status == "exhausted":
+                    low_accounts.append((acc["email"], 0, status, info))
+                elif status == "auth_error":
+                    auth_problem_accounts.append(acc["email"])
+            except Exception:
+                pass
+
+        repair_candidates = list(auth_problem_accounts)
+        if auth_pending_accounts:
+            repair_candidates.extend(a["email"] for a in auth_pending_accounts)
+        if missing_auth_accounts:
+            repair_candidates.extend(a["email"] for a in missing_auth_accounts)
+        repair_candidates = list(dict.fromkeys(repair_candidates))
+
+        actionable_repair_candidates = []
+        throttled_repair_candidates = []
+        for candidate_email in repair_candidates:
+            acc = account_by_email.get(candidate_email.lower())
+            skip_reason = _auth_repair_skip_reason(acc, force=False)
+            if skip_reason:
+                throttled_repair_candidates.append((candidate_email, skip_reason))
+            else:
+                actionable_repair_candidates.append(candidate_email)
+
+        return {
+            "accounts": accounts,
+            "account_by_email": account_by_email,
+            "local_active_count": local_active_count,
+            "auth_pending_accounts": auth_pending_accounts,
+            "missing_auth_accounts": missing_auth_accounts,
+            "active": active,
+            "low_accounts": low_accounts,
+            "auth_problem_accounts": auth_problem_accounts,
+            "repair_candidates": repair_candidates,
+            "actionable_repair_candidates": actionable_repair_candidates,
+            "throttled_repair_candidates": throttled_repair_candidates,
+        }
 
     while not _auto_check_stop.is_set():
+        try:
+            _maybe_reload_runtime_config_from_env_file()
+        except Exception as exc:
+            logger.warning("[配置] 自动热加载失败: %s", exc)
+
         cfg = _auto_check_config
+        target_seats = max(1, int(cfg.get("target_seats", _DEFAULT_TARGET_SEATS)))
+        pool_active_target = _pool_active_target(target_seats)
         logger.info(
-            "[巡检] 等待 %d 分钟后执行下一轮检查（阈值: %d%%, 触发: >=%d 个）",
+            "[巡检] 等待 %d 分钟后执行下一轮检查（目标 seat: %d, 阈值: %d%%, 触发: >=%d 个）",
             cfg["interval"] // 60,
+            target_seats,
             cfg["threshold"],
             cfg["min_low"],
         )
@@ -1704,35 +3003,13 @@ def _auto_check_loop():
 
         try:
             cfg = _auto_check_config  # 重新读取
+            target_seats = max(1, int(cfg.get("target_seats", _DEFAULT_TARGET_SEATS)))
+            pool_active_target = _pool_active_target(target_seats)
             accounts = load_accounts()
-            local_active_count = sum(
-                1 for a in accounts if a["status"] == STATUS_ACTIVE and not _is_main_account_email(a.get("email"))
-            )
-            active = [
-                a
-                for a in accounts
-                if a["status"] == STATUS_ACTIVE
-                and not _is_main_account_email(a.get("email"))
-                and a.get("auth_file")
-                and Path(a["auth_file"]).exists()
-            ]
-
-            low_accounts = []
-            for acc in active:
-                try:
-                    auth_data = json.loads(read_text(Path(acc["auth_file"])))
-                    access_token = auth_data.get("access_token")
-                    if not access_token:
-                        continue
-                    status, info = check_codex_quota(access_token)
-                    if status == "ok" and isinstance(info, dict):
-                        remaining = 100 - info.get("primary_pct", 0)
-                        if remaining < cfg["threshold"]:
-                            low_accounts.append((acc["email"], remaining, status, info))
-                    elif status == "exhausted":
-                        low_accounts.append((acc["email"], 0, status, info))
-                except Exception:
-                    pass
+            state = _collect_auto_check_state(accounts, cfg)
+            local_active_count = state["local_active_count"]
+            low_accounts = state["low_accounts"]
+            auth_problem_accounts = state["auth_problem_accounts"]
 
             if low_accounts:
                 logger.info(
@@ -1740,12 +3017,21 @@ def _auto_check_loop():
                     len(low_accounts),
                     ", ".join(f"{e}({r}%)" for e, r, _status, _info in low_accounts),
                 )
+            if auth_problem_accounts:
+                logger.info(
+                    "[巡检] %d 个账号认证待修复: %s",
+                    len(auth_problem_accounts),
+                    ", ".join(auth_problem_accounts),
+                )
 
-            shortage = max(0, target_seats - local_active_count)
+            seat_shortage = max(0, target_seats - 1 - local_active_count)
             actual_team_count = -1
             team_count_check_failed = False
             trigger_rotate = len(low_accounts) >= cfg["min_low"]
             trigger_cleanup = False
+            trigger_auth_repair = False
+            actionable_repair_candidates = state["actionable_repair_candidates"]
+            throttled_repair_candidates = state["throttled_repair_candidates"]
 
             if not trigger_rotate:
                 actual_team_count = _auto_check_team_member_count()
@@ -1753,24 +3039,71 @@ def _auto_check_loop():
                     team_count_check_failed = True
                 elif actual_team_count > target_seats:
                     trigger_cleanup = True
-                    shortage = 0
+                    seat_shortage = 0
                 else:
-                    shortage = max(0, target_seats - actual_team_count)
-                    trigger_rotate = shortage > 0
+                    team_shortage = max(0, target_seats - actual_team_count)
+                    trigger_rotate = team_shortage > 0
+                    if not trigger_rotate and actual_team_count >= target_seats and actionable_repair_candidates:
+                        trigger_auth_repair = True
 
-            if trigger_rotate or trigger_cleanup:
+                if (
+                    not trigger_rotate
+                    and not trigger_cleanup
+                    and not trigger_auth_repair
+                    and actual_team_count >= target_seats
+                    and local_active_count < pool_active_target
+                    and not throttled_repair_candidates
+                ):
+                    logger.info(
+                        "[巡检] Team 实际成员数已满足（%d/%d），但本地可用 active 仅 %d/%d，先同步本地 Team 状态后重试判断...",
+                        actual_team_count,
+                        target_seats,
+                        local_active_count,
+                        pool_active_target,
+                    )
+                    try:
+                        sync_account_states()
+                    except Exception as exc:
+                        logger.warning("[巡检] 同步本地 Team 状态失败，继续使用当前本地状态: %s", exc)
+                    else:
+                        accounts = load_accounts()
+                        state = _collect_auto_check_state(accounts, cfg)
+                        local_active_count = state["local_active_count"]
+                        low_accounts = state["low_accounts"]
+                        actionable_repair_candidates = state["actionable_repair_candidates"]
+                        throttled_repair_candidates = state["throttled_repair_candidates"]
+                        seat_shortage = max(0, target_seats - 1 - local_active_count)
+                        trigger_rotate = len(low_accounts) >= cfg["min_low"]
+                        if not trigger_rotate and actionable_repair_candidates:
+                            trigger_auth_repair = True
+
+            if trigger_rotate or trigger_cleanup or trigger_auth_repair:
                 # 检查是否有任务在跑
                 if not _playwright_lock.acquire(blocking=False):
-                    logger.info("[巡检] 有任务正在执行，跳过本轮自动轮转/补位/清理")
+                    logger.info("[巡检] 有任务正在执行，跳过本轮自动轮转/补位/清理/认证修复")
                     continue
                 _playwright_lock.release()
 
                 if trigger_rotate:
+                    try:
+                        _require_pool_operation_configs("自动轮转/补位")
+                    except HTTPException as exc:
+                        logger.warning("[巡检] 跳过自动轮转/补位: %s", exc.detail)
+                        continue
+
                     # 将低于阈值的账号标记为 exhausted，rotate 会自动移出并补充
                     from autoteam.accounts import STATUS_EXHAUSTED, update_account
                     from autoteam.codex_auth import quota_result_quota_info, quota_result_resets_at
 
                     for email, remaining, status, info in low_accounts:
+                        if target_seats == 2 and status == "ok":
+                            logger.info(
+                                "[巡检] %s 剩余 %d%% < %d%%，seat=2 预切换模式暂不预标记 exhausted",
+                                email,
+                                remaining,
+                                cfg["threshold"],
+                            )
+                            continue
                         logger.info("[巡检] %s 剩余 %d%%，标记为 exhausted", email, remaining)
                         status_kwargs = {
                             "status": STATUS_EXHAUSTED,
@@ -1786,13 +3119,13 @@ def _auto_check_loop():
                             status_kwargs["quota_resets_at"] = quota_result_resets_at(info) or int(time.time() + 18000)
                         update_account(email, **status_kwargs)
 
-                    if shortage > 0 and len(low_accounts) >= cfg["min_low"]:
+                    if seat_shortage > 0 and len(low_accounts) >= cfg["min_low"]:
                         logger.info(
-                            "[巡检] 当前 active 数不足: %d/%d，且检测到低额度账号，触发自动轮转...",
+                            "[巡检] 当前可用 active 数不足: %d/%d，且检测到低额度账号，触发自动轮转...",
                             local_active_count,
-                            target_seats,
+                            pool_active_target,
                         )
-                    elif shortage > 0:
+                    elif actual_team_count >= 0 and actual_team_count < target_seats:
                         logger.info(
                             "[巡检] Team 实际成员数不足（%d/%d），触发自动补位...",
                             actual_team_count,
@@ -1809,13 +3142,45 @@ def _auto_check_loop():
                             {
                                 "target": target_seats,
                                 "trigger": "auto-check",
-                                "shortage": shortage,
+                                "shortage": max(0, target_seats - actual_team_count)
+                                if actual_team_count >= 0
+                                else seat_shortage,
                                 "low_accounts": len(low_accounts),
                             },
                             target_seats,
                         )
                     except Exception as e:
                         logger.error("[巡检] 自动轮转失败: %s", e)
+                elif trigger_auth_repair:
+                    try:
+                        _require_pool_operation_configs("自动认证修复")
+                    except HTTPException as exc:
+                        logger.warning("[巡检] 跳过自动认证修复: %s", exc.detail)
+                        continue
+
+                    logger.info(
+                        "[巡检] Team 实际成员数已满足（%d/%d），但可用 Codex active 仅 %d/%d，触发自动认证修复...",
+                        actual_team_count,
+                        target_seats,
+                        local_active_count,
+                        pool_active_target,
+                    )
+                    from autoteam.manager import cmd_check
+
+                    try:
+                        _start_task(
+                            "auto-auth-repair",
+                            cmd_check,
+                            {
+                                "trigger": "auto-check",
+                                "team_count": actual_team_count,
+                                "pool_active": local_active_count,
+                                "pool_active_target": pool_active_target,
+                                "repair_candidates": actionable_repair_candidates,
+                            },
+                        )
+                    except Exception as e:
+                        logger.error("[巡检] 自动认证修复失败: %s", e)
                 else:
                     logger.info(
                         "[巡检] Team 实际成员数超出目标（%d/%d），触发自动清理...",
@@ -1854,16 +3219,32 @@ def _auto_check_loop():
                     )
                 elif team_count_check_failed:
                     logger.info("[巡检] Team 成员数校验失败，且未达到低额度触发阈值，跳过本轮自动动作")
-                elif actual_team_count >= target_seats and local_active_count < target_seats:
+                elif actual_team_count >= target_seats and actionable_repair_candidates:
                     logger.info(
-                        "[巡检] Team 实际成员数已满足（%d/%d），当前本地 active=%d/%d，无需补位",
+                        "[巡检] Team 实际成员数已满足（%d/%d），但存在 %d 个待修复账号，等待下一轮自动认证修复",
+                        actual_team_count,
+                        target_seats,
+                        len(actionable_repair_candidates),
+                    )
+                elif actual_team_count >= target_seats and throttled_repair_candidates:
+                    logger.info(
+                        "[巡检] Team 实际成员数已满足（%d/%d），但 %d 个待修复账号仍在冷却/暂停中，暂不自动重试",
+                        actual_team_count,
+                        target_seats,
+                        len(throttled_repair_candidates),
+                    )
+                elif actual_team_count >= target_seats and local_active_count < pool_active_target:
+                    logger.info(
+                        "[巡检] Team 实际成员数已满足（%d/%d），但本地可用 active 仅 %d/%d，且未发现可自动修复的本地账号",
                         actual_team_count,
                         target_seats,
                         local_active_count,
-                        target_seats,
+                        pool_active_target,
                     )
                 else:
-                    logger.info("[巡检] 额度正常且 active 数充足（%d/%d），无需轮转", local_active_count, target_seats)
+                    logger.info(
+                        "[巡检] 额度正常且 active 数充足（%d/%d），无需轮转", local_active_count, pool_active_target
+                    )
 
         except Exception as e:
             logger.error("[巡检] 巡检异常: %s", e)
@@ -1871,28 +3252,82 @@ def _auto_check_loop():
 
 class AutoCheckConfig(BaseModel):
     interval: int = 300  # 巡检间隔（秒）
+    target_seats: int = 5  # 自动巡检目标 Team seat 数
     threshold: int = 10  # 额度阈值（%）
     min_low: int = 2  # 触发轮转的最少账号数
+    retry_add_phone: bool = True  # 是否自动重试 add_phone
+    add_phone_max_retries: int = 3  # add_phone 最大自动重试次数
+
+
+def _normalized_auto_check_config(cfg: AutoCheckConfig | dict[str, object]) -> dict[str, int | bool]:
+    if isinstance(cfg, AutoCheckConfig):
+        interval = cfg.interval
+        target_seats = cfg.target_seats
+        threshold = cfg.threshold
+        min_low = cfg.min_low
+        retry_add_phone = cfg.retry_add_phone
+        add_phone_max_retries = cfg.add_phone_max_retries
+    else:
+        interval = cfg.get("interval", _auto_check_config.get("interval", _DEFAULT_INTERVAL))
+        target_seats = cfg.get("target_seats", _auto_check_config.get("target_seats", _DEFAULT_TARGET_SEATS))
+        threshold = cfg.get("threshold", _auto_check_config.get("threshold", _DEFAULT_THRESHOLD))
+        min_low = cfg.get("min_low", _auto_check_config.get("min_low", _DEFAULT_MIN_LOW))
+        retry_add_phone = cfg.get(
+            "retry_add_phone", _auto_check_config.get("retry_add_phone", _DEFAULT_RETRY_ADD_PHONE)
+        )
+        add_phone_max_retries = cfg.get(
+            "add_phone_max_retries",
+            _auto_check_config.get("add_phone_max_retries", _DEFAULT_ADD_PHONE_MAX_RETRIES),
+        )
+
+    return {
+        "interval": max(60, int(interval)),
+        "target_seats": max(1, int(target_seats)),
+        "threshold": max(1, min(100, int(threshold))),
+        "min_low": max(1, int(min_low)),
+        "retry_add_phone": bool(retry_add_phone),
+        "add_phone_max_retries": max(1, int(add_phone_max_retries)),
+    }
 
 
 @app.get("/api/config/auto-check")
 def get_auto_check_config():
     """获取巡检配置"""
-    return _auto_check_config.copy()
+    cfg = _auto_check_config.copy()
+    cfg.setdefault("target_seats", _DEFAULT_TARGET_SEATS)
+    return cfg
 
 
 @app.put("/api/config/auto-check")
 def set_auto_check_config(cfg: AutoCheckConfig):
-    """修改巡检配置（运行时生效）"""
-    _auto_check_config["interval"] = max(60, cfg.interval)  # 最少 1 分钟
-    _auto_check_config["threshold"] = max(1, min(100, cfg.threshold))
-    _auto_check_config["min_low"] = max(1, cfg.min_low)
+    """修改巡检配置（运行时生效，并持久化到 .env）"""
+    from autoteam.setup_wizard import _write_env
+
+    normalized = _normalized_auto_check_config(cfg)
+    _auto_check_config.update(normalized)
+
+    persisted = {
+        "AUTO_CHECK_INTERVAL": str(normalized["interval"]),
+        "AUTO_CHECK_TARGET_SEATS": str(normalized["target_seats"]),
+        "AUTO_CHECK_THRESHOLD": str(normalized["threshold"]),
+        "AUTO_CHECK_MIN_LOW": str(normalized["min_low"]),
+        "AUTO_CHECK_RETRY_ADD_PHONE": "true" if normalized["retry_add_phone"] else "false",
+        "AUTO_CHECK_ADD_PHONE_MAX_RETRIES": str(normalized["add_phone_max_retries"]),
+    }
+    for key, value in persisted.items():
+        os.environ[key] = value
+        _write_env(key, value)
+
+    _sync_runtime_env_reload_state()
     _auto_check_restart.set()  # 唤醒巡检线程，立即应用新配置
     logger.info(
-        "[巡检] 配置已更新: 间隔=%ds 阈值=%d%% 触发=%d个",
+        "[巡检] 配置已更新并持久化: 间隔=%ds 目标seat=%d 阈值=%d%% 触发=%d个 add_phone自动重试=%s 最大重试=%d",
         _auto_check_config["interval"],
+        _auto_check_config["target_seats"],
         _auto_check_config["threshold"],
         _auto_check_config["min_low"],
+        "开" if _auto_check_config["retry_add_phone"] else "关",
+        _auto_check_config["add_phone_max_retries"],
     )
     return _auto_check_config.copy()
 
@@ -1908,6 +3343,7 @@ def _start_auto_check():
     except Exception as exc:
         logger.warning("[启动] 修复 auths 认证文件权限失败: %s", exc)
 
+    _sync_runtime_env_reload_state()
     thread = threading.Thread(target=_auto_check_loop, daemon=True)
     thread.start()
 
@@ -1915,6 +3351,10 @@ def _start_auto_check():
 @app.on_event("shutdown")
 def _stop_auto_check():
     _auto_check_stop.set()
+    try:
+        _pw_executor.stop()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1945,6 +3385,7 @@ class _QuietAccessLog(logging.Filter):
         "/api/status",
         "/api/tasks",
         "/api/config/auto-check",
+        "/api/config/runtime",
         "/api/admin/status",
         "/api/main-codex/status",
         "/api/manual-account/status",

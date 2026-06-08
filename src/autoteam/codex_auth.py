@@ -21,6 +21,7 @@ from autoteam.admin_state import (
 )
 from autoteam.auth_storage import AUTH_DIR, ensure_auth_dir, ensure_auth_file_permissions
 from autoteam.config import get_playwright_launch_options
+from autoteam.signup_profile import SignupProfile, generate_signup_profile
 from autoteam.textio import write_text
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,7 @@ CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CALLBACK_PORT = 1455
 CODEX_REDIRECT_URI = f"http://localhost:{CODEX_CALLBACK_PORT}/auth/callback"
+_EARLY_OAUTH_BLOCK_FAILURE_TYPES = {"add_phone", "human_verification", "site_unavailable"}
 
 
 def _generate_pkce():
@@ -60,6 +62,78 @@ def _parse_jwt_payload(token):
 def _screenshot(page, name):
     SCREENSHOT_DIR.mkdir(exist_ok=True)
     page.screenshot(path=str(SCREENSHOT_DIR / name), full_page=True)
+
+
+def _page_excerpt(page, limit=240):
+    try:
+        text = page.locator("body").inner_text(timeout=1500)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:limit]
+    except Exception:
+        return ""
+
+
+def _classify_oauth_failure(url, body_excerpt=""):
+    url = (url or "").lower()
+    body = (body_excerpt or "").lower()
+
+    if "add-phone" in url:
+        return "add_phone", "需要手机号验证", False
+    if "choose-an-account" in url:
+        return "choose_account_selection", "卡在账号选择页", True
+    if "verify you are human" in body or "captcha" in body:
+        return "human_verification", "命中人机验证", False
+    if "unable to load site" in body or "try again later" in body or "status page" in body:
+        return "site_unavailable", "站点暂时不可用或代理异常", True
+    if "email-verification" in url:
+        return "email_verification", "卡在邮箱验证码页", True
+    if "workspace" in url:
+        return "workspace_selection", "卡在 workspace 选择页", True
+    if "/auth/login" in url or "log-in-or-create-account" in url:
+        return "login_state_lost", "登录态丢失或回到了登录页", True
+    return "auth_code_missing", f"未获取到 auth code（停留在 {url or 'unknown'}）", True
+
+
+def _build_oauth_failure_result(url, body_excerpt=""):
+    error_type, error_detail, retryable = _classify_oauth_failure(url, body_excerpt)
+    return {
+        "ok": False,
+        "bundle": None,
+        "error_type": error_type,
+        "error_detail": error_detail,
+        "retryable": retryable,
+        "current_url": url,
+        "body_excerpt": body_excerpt,
+    }
+
+
+def _detect_early_oauth_block(page):
+    body_excerpt = _page_excerpt(page)
+    failure = _build_oauth_failure_result(getattr(page, "url", ""), body_excerpt)
+    if failure["error_type"] in _EARLY_OAUTH_BLOCK_FAILURE_TYPES:
+        return failure
+    return None
+
+
+def _wait_for_oauth_page_progress(page, previous_url="", timeout=5):
+    previous_url = (previous_url or "").lower()
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        current_url = (getattr(page, "url", "") or "").lower()
+        if f"localhost:{CODEX_CALLBACK_PORT}/auth/callback" in current_url:
+            return None
+
+        failure = _detect_early_oauth_block(page)
+        if failure:
+            return failure
+
+        if previous_url and current_url and current_url != previous_url:
+            return None
+
+        time.sleep(0.5)
+
+    return _detect_early_oauth_block(page)
 
 
 def _build_auth_url(code_challenge, state):
@@ -193,6 +267,7 @@ _OTP_INPUT_SELECTORS = (
     'input[name="code"], input[inputmode="numeric"], input[autocomplete="one-time-code"], '
     'input[placeholder*="验证码"], input[placeholder*="code" i]'
 )
+_OTP_SINGLE_INPUT_SELECTORS = 'input[maxlength="1"], input[data-input-otp], input[aria-label*="digit" i]'
 _OTP_INVALID_HINTS = (
     "invalid code",
     "incorrect code",
@@ -202,6 +277,73 @@ _OTP_INVALID_HINTS = (
     "验证码无效",
     "验证码错误",
     "验证码已过期",
+)
+
+_WORKSPACE_PAGE_HINTS = (
+    "choose a workspace",
+    "select a workspace",
+    "launch a workspace",
+    "workspace",
+    "personal workspace",
+    "personal account",
+    "选择一个工作空间",
+    "选择工作空间",
+)
+_WORKSPACE_IGNORE_LABELS = {
+    "choose a workspace",
+    "select a workspace",
+    "workspace",
+    "terms of use",
+    "privacy policy",
+    "continue",
+    "继续",
+    "allow",
+    "log in",
+    "cancel",
+    "back",
+    "resend email",
+    "use password",
+    "continue with password",
+    "log in with a one-time code",
+    "login with a one-time code",
+    "one-time code",
+    "email code",
+}
+_WORKSPACE_IGNORE_SUBSTRINGS = (
+    "new organization",
+    "finish setting up",
+    "set up on the next page",
+    "one-time code",
+    "email code",
+    "continue with password",
+    "use password",
+)
+_CHOOSE_ACCOUNT_PAGE_HINTS = (
+    "choose an account",
+    "select an account",
+    "continue as",
+    "choose a chatgpt account",
+    "选择一个账号",
+    "选择账号",
+)
+_CHOOSE_ACCOUNT_IGNORE_LABELS = {
+    "choose an account",
+    "select an account",
+    "choose a chatgpt account",
+    "continue as",
+    "continue",
+    "继续",
+    "allow",
+    "log in",
+    "cancel",
+    "back",
+    "terms of use",
+    "privacy policy",
+}
+_CHOOSE_ACCOUNT_IGNORE_SUBSTRINGS = (
+    "terms of use",
+    "privacy policy",
+    "continue with",
 )
 
 
@@ -234,6 +376,9 @@ def _wait_for_otp_submit_result(page, timeout=12):
     deadline = time.time() + timeout
 
     while time.time() < deadline:
+        current_url = (getattr(page, "url", "") or "").lower()
+        if current_url and "email-verification" not in current_url:
+            return "accepted", None
         err = _detect_otp_error(page)
         if err:
             return "invalid", err
@@ -247,11 +392,486 @@ def _wait_for_otp_submit_result(page, timeout=12):
     return "pending", None
 
 
-def login_codex_via_browser(email, password, mail_client=None):
+def _visible_otp_slot_inputs(page, timeout=300):
+    try:
+        candidates = page.locator(_OTP_SINGLE_INPUT_SELECTORS).all()
+    except Exception:
+        return []
+
+    visible = []
+    for loc in candidates:
+        try:
+            if loc.is_visible(timeout=timeout):
+                visible.append(loc)
+        except Exception:
+            continue
+    return visible
+
+
+def _fill_otp_code(page, code: str) -> bool:
+    value = str(code or "").strip()
+    if not value:
+        return False
+
+    slot_inputs = _visible_otp_slot_inputs(page, timeout=200)
+    if len(slot_inputs) >= min(4, len(value)):
+        logger.info("[Codex] 检测到 %d 个单字符验证码输入框", len(slot_inputs))
+        for index, char in enumerate(value):
+            if index >= len(slot_inputs):
+                break
+            loc = slot_inputs[index]
+            try:
+                loc.click(force=True)
+            except Exception:
+                pass
+            try:
+                loc.fill("")
+            except Exception:
+                pass
+            try:
+                loc.fill(char)
+            except Exception:
+                try:
+                    loc.type(char, delay=50)
+                except Exception:
+                    try:
+                        page.keyboard.type(char, delay=50)
+                    except Exception:
+                        return False
+            time.sleep(0.1)
+        return True
+
+    try:
+        otp_input = page.locator(_OTP_INPUT_SELECTORS).first
+        if otp_input.is_visible(timeout=2000):
+            otp_input.fill(value)
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _click_otp_submit_button(page) -> bool:
+    for selector in (
+        'button[type="submit"]',
+        'button:has-text("Continue")',
+        'button:has-text("继续")',
+        'button:has-text("Verify")',
+    ):
+        try:
+            button = page.locator(selector).first
+            if button.is_visible(timeout=800):
+                button.click()
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _poll_mail_verification_code(
+    mail_client,
+    email: str,
+    *,
+    after_email_id: int,
+    used_email_ids: set[int],
+    timeout: int = 120,
+    require_sender: bool = False,
+):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for em in mail_client.search_emails_by_recipient(email, size=5):
+            email_id = em.get("emailId", 0)
+            if email_id <= after_email_id or email_id in used_email_ids:
+                continue
+
+            if require_sender:
+                sender = (em.get("sendEmail") or "").lower()
+                if "openai" not in sender and "chatgpt" not in sender:
+                    continue
+
+            subject = (em.get("subject") or "").lower()
+            if "invited" in subject or "invitation" in subject:
+                continue
+
+            code = mail_client.extract_verification_code(em)
+            if code:
+                return code, email_id
+        time.sleep(3)
+
+    return None, 0
+
+
+def _resolve_email_verification(
+    page,
+    *,
+    mail_client,
+    email: str,
+    after_email_id: int,
+    used_email_ids: set[int],
+    wait_log: str,
+    require_sender: bool = False,
+    wait_timeout: int = 120,
+    submit_timeout: int = 15,
+) -> str:
+    logger.info(wait_log, after_email_id)
+
+    otp, otp_email_id = _poll_mail_verification_code(
+        mail_client,
+        email,
+        after_email_id=after_email_id,
+        used_email_ids=used_email_ids,
+        timeout=wait_timeout,
+        require_sender=require_sender,
+    )
+    if not otp:
+        logger.warning("[Codex] 未获取到验证码")
+        return "no_code"
+
+    logger.info("[Codex] 获取到验证码: %s", otp)
+
+    for submit_attempt in range(1, 3):
+        current_url = (getattr(page, "url", "") or "").lower()
+        if current_url and "email-verification" not in current_url:
+            used_email_ids.add(otp_email_id)
+            return "accepted"
+
+        if not _fill_otp_code(page, otp):
+            if current_url and "email-verification" not in current_url:
+                used_email_ids.add(otp_email_id)
+                return "accepted"
+            if submit_attempt < 2:
+                logger.warning("[Codex] 验证码输入框不可用，准备重试第 %d/2 次", submit_attempt + 1)
+                time.sleep(2)
+                continue
+            used_email_ids.add(otp_email_id)
+            logger.warning("[Codex] 验证码输入框不可用，标记并跳过邮件 %s", otp_email_id)
+            return "input_unavailable"
+
+        time.sleep(0.5)
+        _click_otp_submit_button(page)
+        logger.info("[Codex] 已输入验证码: %s", otp)
+
+        submit_status, submit_detail = _wait_for_otp_submit_result(page, timeout=submit_timeout)
+        if submit_status == "accepted":
+            used_email_ids.add(otp_email_id)
+            return "accepted"
+        if submit_status == "invalid":
+            used_email_ids.add(otp_email_id)
+            detail_suffix = f"，命中提示: {submit_detail}" if submit_detail else ""
+            logger.warning(
+                "[Codex] 验证码邮件 %s（code=%s）被页面判定无效%s，标记并跳过该邮件",
+                otp_email_id,
+                otp,
+                detail_suffix,
+            )
+            return "invalid"
+
+        if submit_attempt < 2:
+            logger.warning(
+                "[Codex] 验证码邮件 %s（code=%s）提交后未确认成功，准备重试第 %d/2 次",
+                otp_email_id,
+                otp,
+                submit_attempt + 1,
+            )
+            time.sleep(2)
+        else:
+            used_email_ids.add(otp_email_id)
+            logger.warning(
+                "[Codex] 验证码邮件 %s（code=%s）提交后仍未确认成功，标记并跳过该邮件",
+                otp_email_id,
+                otp,
+            )
+            return "pending"
+
+    return "pending"
+
+
+def _complete_oauth_about_you(page, signup_profile: SignupProfile | None = None) -> bool:
+    signup_profile = signup_profile or generate_signup_profile()
+
+    logger.info("[Codex] 检测到 about-you 页面，填写个人信息...")
+    try:
+        name_input = page.locator('input[name="name"]').first
+        if name_input.is_visible(timeout=3000):
+            name_input.fill(signup_profile.full_name)
+            logger.info("[Codex] 已填入随机姓名: %s", signup_profile.full_name)
+
+        spinbuttons = page.locator('[role="spinbutton"]').all()
+        if len(spinbuttons) >= 3:
+            try:
+                page.locator("text=生日日期").click()
+                time.sleep(0.5)
+            except Exception:
+                pass
+            for sb, val in zip(spinbuttons[:3], signup_profile.positional_birthday_orders()[0]):
+                sb.click(force=True)
+                time.sleep(0.2)
+                page.keyboard.type(val, delay=80)
+                time.sleep(0.3)
+            logger.info("[Codex] 已填入随机生日: %s (spinbutton)", signup_profile.birthday_text)
+        else:
+            age_input = page.locator('input[name="age"], input[placeholder*="年龄"]').first
+            try:
+                if age_input.is_visible(timeout=3000):
+                    age_input.fill(signup_profile.age_text)
+                    logger.info("[Codex] 已填入随机年龄: %s", signup_profile.age_text)
+            except Exception:
+                logger.warning("[Codex] 未找到年龄/生日输入框")
+
+        time.sleep(0.5)
+        page.locator(
+            'button:has-text("继续"), button:has-text("Continue"), button:has-text("完成帐户创建"), button[type="submit"]'
+        ).first.click()
+        time.sleep(5)
+        _screenshot(page, "codex_03d_after_aboutyou.png")
+        logger.info("[Codex] about-you 完成，当前 URL: %s", page.url)
+        return True
+    except Exception as e:
+        logger.error("[Codex] about-you 处理失败: %s", e)
+        return False
+
+
+def _is_workspace_ignored_label(text: str) -> bool:
+    lowered = str(text or "").strip().lower()
+    if lowered in _WORKSPACE_IGNORE_LABELS:
+        return True
+    return any(token in lowered for token in _WORKSPACE_IGNORE_SUBSTRINGS)
+
+
+def _is_workspace_selection_page(page) -> bool:
+    url = (page.url or "").lower()
+    if "workspace" in url:
+        return True
+
+    try:
+        body = page.locator("body").inner_text(timeout=1200).lower()
+    except Exception:
+        body = ""
+
+    hint_hits = sum(1 for hint in _WORKSPACE_PAGE_HINTS if hint in body)
+    if "organization" in url:
+        return hint_hits >= 2
+    return hint_hits >= 2 or "launch a workspace" in body
+
+
+def _is_choose_account_page(page) -> bool:
+    url = (page.url or "").lower()
+    if "choose-an-account" in url:
+        return True
+
+    try:
+        body = page.locator("body").inner_text(timeout=1200).lower()
+    except Exception:
+        body = ""
+
+    return any(hint in body for hint in _CHOOSE_ACCOUNT_PAGE_HINTS)
+
+
+def _workspace_label_candidates(page):
+    if not _is_workspace_selection_page(page):
+        return []
+
+    selectors = (
+        "button",
+        "a",
+        '[role="button"]',
+        '[role="option"]',
+        '[aria-selected="true"]',
+        '[aria-selected="false"]',
+        "[data-state]",
+        "li",
+        "label",
+        "div",
+    )
+    seen = set()
+    candidates = []
+    for selector in selectors:
+        try:
+            for loc in page.locator(selector).all():
+                try:
+                    if not loc.is_visible(timeout=100):
+                        continue
+                    text = re.sub(r"\s+", " ", loc.inner_text(timeout=200)).strip()
+                except Exception:
+                    continue
+                lowered = text.lower()
+                if not text or lowered in seen or len(text) > 80 or _is_workspace_ignored_label(lowered):
+                    continue
+                seen.add(lowered)
+                candidates.append((text, loc))
+        except Exception:
+            continue
+    return candidates
+
+
+def _is_choose_account_ignored_label(text: str) -> bool:
+    lowered = str(text or "").strip().lower()
+    if lowered in _CHOOSE_ACCOUNT_IGNORE_LABELS:
+        return True
+    return any(token in lowered for token in _CHOOSE_ACCOUNT_IGNORE_SUBSTRINGS)
+
+
+def _choose_account_label_candidates(page):
+    if not _is_choose_account_page(page):
+        return []
+
+    selectors = (
+        "button",
+        "a",
+        '[role="button"]',
+        '[role="option"]',
+        '[aria-selected="true"]',
+        '[aria-selected="false"]',
+        "[data-state]",
+        "li",
+        "label",
+        "div",
+    )
+    seen = set()
+    candidates = []
+    for selector in selectors:
+        try:
+            for loc in page.locator(selector).all():
+                try:
+                    if not loc.is_visible(timeout=100):
+                        continue
+                    text = re.sub(r"\s+", " ", loc.inner_text(timeout=200)).strip()
+                except Exception:
+                    continue
+                lowered = text.lower()
+                if not text or lowered in seen or len(text) > 160 or _is_choose_account_ignored_label(lowered):
+                    continue
+                seen.add(lowered)
+                candidates.append((text, loc))
+        except Exception:
+            continue
+    return candidates
+
+
+def _wait_for_choose_account_exit(page, timeout=12) -> bool:
+    deadline = time.time() + timeout
+    last_url = (getattr(page, "url", "") or "").lower()
+
+    while time.time() < deadline:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=1000)
+        except Exception:
+            pass
+
+        current_url = (getattr(page, "url", "") or "").lower()
+        if f"localhost:{CODEX_CALLBACK_PORT}/auth/callback" in current_url:
+            return True
+        if not _is_choose_account_page(page):
+            return True
+
+        last_url = current_url
+        time.sleep(0.5)
+
+    logger.warning("[Codex] 账号选择后页面仍停留在选择页 | URL=%s", last_url)
+    return False
+
+
+def _click_workspace_locator(loc) -> bool:
+    try:
+        loc.click(timeout=3000)
+        return True
+    except Exception:
+        try:
+            loc.click(force=True, timeout=3000)
+            return True
+        except Exception:
+            return False
+
+
+def _select_team_workspace(page, workspace_name: str) -> bool:
+    preferred_name = str(workspace_name or "").strip()
+    if not preferred_name:
+        return False
+
+    preferred_name_lower = preferred_name.lower()
+    for text, loc in _workspace_label_candidates(page):
+        if text.strip().lower() != preferred_name_lower:
+            continue
+        if not _click_workspace_locator(loc):
+            continue
+        logger.info("[Codex] 选择 Team workspace: %s", text)
+        time.sleep(3)
+        return True
+
+    # fallback: 某些页面里的 workspace 项是普通 div / span 包裹文本，不带 button/option role
+    for selector in (
+        f'text="{preferred_name}"',
+        f"text=/{re.escape(preferred_name)}/i",
+    ):
+        try:
+            loc = page.locator(selector).first
+            if not loc.is_visible(timeout=500):
+                continue
+            if not _click_workspace_locator(loc):
+                continue
+            logger.info("[Codex] 选择 Team workspace: %s", preferred_name)
+            time.sleep(3)
+            return True
+        except Exception:
+            continue
+
+    return False
+
+
+def _select_oauth_account(page, email: str) -> bool:
+    preferred_email = str(email or "").strip().lower()
+    if not preferred_email:
+        return False
+
+    for text, loc in _choose_account_label_candidates(page):
+        lowered = text.strip().lower()
+        if preferred_email not in lowered:
+            continue
+        if not _click_workspace_locator(loc):
+            continue
+        logger.info("[Codex] 选择 OAuth 账号: %s", text)
+        time.sleep(2)
+        try:
+            confirm = page.locator(
+                'button:has-text("Continue"), button:has-text("继续"), button:has-text("Allow")'
+            ).first
+            if confirm.is_visible(timeout=800):
+                confirm.click()
+                logger.info("[Codex] 已确认 OAuth 账号选择")
+                time.sleep(3)
+        except Exception:
+            pass
+        return True
+
+    for selector in (
+        f'text="{email}"',
+        f"text=/{re.escape(email)}/i",
+    ):
+        try:
+            loc = page.locator(selector).first
+            if not loc.is_visible(timeout=500):
+                continue
+            if not _click_workspace_locator(loc):
+                continue
+            logger.info("[Codex] 选择 OAuth 账号: %s", email)
+            time.sleep(2)
+            return True
+        except Exception:
+            continue
+
+    return False
+
+
+def login_codex_via_browser(
+    email, password, mail_client=None, *, return_result=False, signup_profile: SignupProfile | None = None
+):
     """
     通过 Playwright 自动完成 Codex OAuth 登录。
     mail_client: CloudMailClient 实例，用于自动读取登录验证码。
     返回 auth bundle: {access_token, refresh_token, id_token, account_id, email, plan_type}
+    return_result=True 时返回:
+      {ok: bool, bundle: dict|None, error_type: str|None, error_detail: str|None, retryable: bool}
     """
     code_verifier, code_challenge = _generate_pkce()
     state = secrets.token_urlsafe(16)
@@ -264,6 +884,7 @@ def login_codex_via_browser(email, password, mail_client=None):
     logger.info("[Codex] 开始 OAuth 登录: %s", email)
 
     auth_code = None
+    failure_result = None
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**get_playwright_launch_options())
@@ -361,59 +982,28 @@ def login_codex_via_browser(email, password, mail_client=None):
 
         # 可能需要邮箱验证码
         try:
-            ci = _page.locator('input[name="code"]').first
-            if ci.is_visible(timeout=5000) and mail_client:
-                logger.info("[Codex] ChatGPT 登录需要验证码，等待 emailId > %d 的新邮件...", _email_id_before_login)
-                otp = None
-                otp_email_id = 0
-                t0 = time.time()
-                while time.time() - t0 < 120:
-                    for em in mail_client.search_emails_by_recipient(email, size=5):
-                        email_id = em.get("emailId", 0)
-                        if email_id <= _email_id_before_login or email_id in _used_email_ids:
-                            continue
-                        otp = mail_client.extract_verification_code(em)
-                        if otp:
-                            otp_email_id = email_id
-                            break
-                    if otp:
-                        break
-                    time.sleep(3)
-                if otp:
-                    _used_email_ids.add(otp_email_id)
-                    ci.fill(otp)
-                    time.sleep(0.5)
-                    _page.locator('button[type="submit"]').first.click()
-                    time.sleep(5)
+            if mail_client and _is_otp_input_visible(_page, timeout=5000):
+                _resolve_email_verification(
+                    _page,
+                    mail_client=mail_client,
+                    email=email,
+                    after_email_id=_email_id_before_login,
+                    used_email_ids=_used_email_ids,
+                    wait_log="[Codex] ChatGPT 登录需要验证码，等待 emailId > %d 的新邮件...",
+                )
         except Exception:
             pass
 
         _screenshot(_page, "codex_00_chatgpt_login.png")
         logger.info("[Codex] ChatGPT 登录后 URL: %s", _page.url)
 
-        # 如果是 workspace 选择页面，选择 Team
-        if "workspace" in _page.url:
+        # 如果是 workspace 选择页面，选择配置的 Team workspace
+        if _is_workspace_selection_page(_page):
             workspace_name = get_chatgpt_workspace_name()
             logger.info("[Codex] 检测到 workspace 选择页面...")
             try:
-                ws_btn = _page.locator(f'text="{workspace_name}"').first
-                if workspace_name and ws_btn.is_visible(timeout=3000):
-                    logger.info("[Codex] 选择 workspace: %s", workspace_name)
-                    ws_btn.click()
-                    time.sleep(5)
-                else:
-                    # fallback: 选第二个选项（第一个通常是"个人"）
-                    options = _page.locator('a, button, [role="button"]').all()
-                    for opt in options:
-                        try:
-                            text = opt.inner_text(timeout=1000).strip()
-                            if text and "个人" not in text and "Personal" not in text and text not in ("ChatGPT", ""):
-                                logger.info("[Codex] 选择 workspace: %s", text)
-                                opt.click()
-                                time.sleep(5)
-                                break
-                        except Exception:
-                            continue
+                if not _select_team_workspace(_page, workspace_name):
+                    logger.warning("[Codex] 未匹配到目标 Team workspace: %s", workspace_name or "<empty>")
             except Exception:
                 pass
             _screenshot(_page, "codex_00_after_workspace.png")
@@ -501,167 +1091,66 @@ def login_codex_via_browser(email, password, mail_client=None):
 
         # 可能需要邮箱登录验证码
         _screenshot(page, "codex_03b_check_otp.png")
-        code_input = None
-        try:
-            code_input = page.locator(
-                'input[name="code"], input[placeholder*="验证码"], input[placeholder*="code" i]'
-            ).first
-            if not code_input.is_visible(timeout=5000):
-                code_input = None
-        except Exception:
-            code_input = None
+        code_input_visible = _is_otp_input_visible(page, timeout=5000)
 
-        if code_input and mail_client:
-            logger.info("[Codex] 需要登录验证码，等待 emailId > %d 的新邮件...", _email_id_before_login)
-
-            start_t = time.time()
-            otp_code = None
-            otp_email_id = 0
-            while time.time() - start_t < 120:
-                emails = mail_client.search_emails_by_recipient(email, size=5)
-                for em in emails:
-                    email_id = em.get("emailId", 0)
-                    if email_id <= _email_id_before_login or email_id in _used_email_ids:
-                        continue
-                    subj = em.get("subject", "").lower()
-                    if "invited" in subj or "invitation" in subj:
-                        continue
-                    otp_code = mail_client.extract_verification_code(em)
-                    if otp_code:
-                        otp_email_id = email_id
-                        break
-                if otp_code:
-                    break
-                time.sleep(3)
-
-            if otp_code:
-                _used_email_ids.add(otp_email_id)
-                logger.info("[Codex] 获取到验证码: %s", otp_code)
-                code_input.fill(otp_code)
-                time.sleep(0.5)
-                page.locator(
-                    'button:has-text("Continue"), button:has-text("继续"), button[type="submit"]'
-                ).first.click()
-                time.sleep(5)
-                _screenshot(page, "codex_03c_after_otp.png")
-            else:
-                logger.warning("[Codex] 未获取到验证码")
-        elif code_input:
+        if code_input_visible and mail_client:
+            _resolve_email_verification(
+                page,
+                mail_client=mail_client,
+                email=email,
+                after_email_id=_email_id_before_login,
+                used_email_ids=_used_email_ids,
+                wait_log="[Codex] 需要登录验证码，等待 emailId > %d 的新邮件...",
+            )
+            _screenshot(page, "codex_03c_after_otp.png")
+        elif code_input_visible:
             logger.warning("[Codex] 需要验证码但无 mail_client，无法自动获取")
 
-        # 处理 about-you 页面（可能出现在 OAuth 流程中）
         if "about-you" in page.url:
-            logger.info("[Codex] 检测到 about-you 页面，填写个人信息...")
-            try:
-                name_input = page.locator('input[name="name"]').first
-                if name_input.is_visible(timeout=3000):
-                    name_input.fill("User")
-
-                # 自适应：生日日期（spinbutton）或年龄（普通 input）
-                spinbuttons = page.locator('[role="spinbutton"]').all()
-                if len(spinbuttons) >= 3:
-                    # 类型 A：React Aria DateField
-                    try:
-                        page.locator("text=生日日期").click()
-                        time.sleep(0.5)
-                    except Exception:
-                        pass
-                    for sb, val in zip(spinbuttons[:3], ["1995", "06", "15"]):
-                        sb.click(force=True)
-                        time.sleep(0.2)
-                        page.keyboard.type(val, delay=80)
-                        time.sleep(0.3)
-                    logger.info("[Codex] 填入生日: 1995/06/15 (spinbutton)")
-                else:
-                    # 类型 B：普通年龄数字输入框
-                    age_input = page.locator('input[name="age"], input[placeholder*="年龄"]').first
-                    try:
-                        if age_input.is_visible(timeout=3000):
-                            age_input.fill("25")
-                            logger.info("[Codex] 填入年龄: 25")
-                    except Exception:
-                        logger.warning("[Codex] 未找到年龄/生日输入框")
-
-                time.sleep(0.5)
-                page.locator(
-                    'button:has-text("继续"), button:has-text("Continue"), button:has-text("完成帐户创建"), button[type="submit"]'
-                ).first.click()
-                time.sleep(5)
-                _screenshot(page, "codex_03d_after_aboutyou.png")
-                logger.info("[Codex] about-you 完成，当前 URL: %s", page.url)
-            except Exception as e:
-                logger.error("[Codex] about-you 处理失败: %s", e)
+            _complete_oauth_about_you(page, signup_profile)
 
         # 处理多个授权/同意页面（可能有多步）
         for step in range(10):
             if auth_code:
                 break
 
+            blocking_failure = _detect_early_oauth_block(page)
+            if blocking_failure:
+                logger.warning(
+                    "[Codex] 提前识别到 OAuth 阻塞页 (step %d): %s | URL=%s",
+                    step + 1,
+                    blocking_failure["error_detail"],
+                    blocking_failure["current_url"],
+                )
+                _screenshot(page, f"codex_04_blocked_{step + 1}.png")
+                failure_result = blocking_failure
+                break
+
             _screenshot(page, f"codex_04_step{step + 1}_before.png")
+
+            try:
+                if _is_choose_account_page(page):
+                    _screenshot(page, f"codex_04_choose_account_{step + 1}_before.png")
+                    logger.info("[Codex] 检测到账号选择页 (step %d)，尝试选择: %s", step + 1, email)
+                    selected = _select_oauth_account(page, email)
+                    _screenshot(page, f"codex_04_choose_account_{step + 1}_after.png")
+                    if not selected:
+                        logger.warning("[Codex] 无法自动选择 OAuth 账号: %s (step %d)", email, step + 1)
+                    else:
+                        _wait_for_choose_account_exit(page, timeout=12)
+                    continue
+            except Exception:
+                pass
 
             # 在任何页面中，如果有 workspace/组织选择，先选 Team
             try:
-                page_text = page.inner_text("body")[:1000]
-
-                # 选择 Team workspace（用配置的名称精确匹配）
                 workspace_name = get_chatgpt_workspace_name()
                 # 检测"选择一个工作空间"页面，点击 Team workspace
-                if workspace_name and (
-                    "选择一个工作空间" in page_text or "Select a workspace" in page_text or "选择工作空间" in page_text
-                ):
+                if _is_workspace_selection_page(page):
                     selected = False
                     _screenshot(page, f"codex_04_workspace_{step + 1}_before.png")
                     logger.info("[Codex] 检测到工作空间选择页 (step %d)，尝试选择: %s", step + 1, workspace_name)
-
-                    # 用 JS 直接点击包含 workspace 名称的元素（最可靠）
-                    try:
-                        clicked = page.evaluate(
-                            """(name) => {
-                            const els = document.querySelectorAll('*');
-                            for (const el of els) {
-                                const text = (el.textContent || '').trim();
-                                if (text === name && !text.includes('个人') && !text.includes('Personal')) {
-                                    // 找到最近的可点击父元素
-                                    let target = el;
-                                    while (target && target.tagName !== 'BODY') {
-                                        const tag = target.tagName.toLowerCase();
-                                        if (['button', 'a', 'li', 'label'].includes(tag)
-                                            || target.getAttribute('role')
-                                            || target.onclick
-                                            || target.classList.length > 0) {
-                                            target.click();
-                                            return true;
-                                        }
-                                        target = target.parentElement;
-                                    }
-                                    el.click();
-                                    return true;
-                                }
-                            }
-                            return false;
-                        }""",
-                            workspace_name,
-                        )
-                        if clicked:
-                            time.sleep(1)
-                            selected = True
-                            logger.info("[Codex] 已选择 workspace (JS): %s (step %d)", workspace_name, step + 1)
-                    except Exception as e:
-                        logger.warning("[Codex] JS 选择 workspace 失败: %s", e)
-
-                    if not selected:
-                        # fallback: Playwright 选择器
-                        try:
-                            ws_el = page.locator(f"text={workspace_name}").first
-                            if ws_el.is_visible(timeout=2000):
-                                ws_el.click(force=True)
-                                time.sleep(1)
-                                selected = True
-                                logger.info(
-                                    "[Codex] 已选择 workspace (force click): %s (step %d)", workspace_name, step + 1
-                                )
-                        except Exception:
-                            pass
+                    selected = _select_team_workspace(page, workspace_name)
 
                     _screenshot(page, f"codex_04_workspace_{step + 1}_after.png")
                     if selected:
@@ -669,25 +1158,27 @@ def login_codex_via_browser(email, password, mail_client=None):
                         try:
                             cont_btn = page.locator('button:has-text("继续"), button:has-text("Continue")').first
                             if cont_btn.is_visible(timeout=3000):
+                                previous_url = page.url
                                 cont_btn.click()
-                                time.sleep(3)
+                                failure = _wait_for_oauth_page_progress(page, previous_url=previous_url, timeout=3)
+                                if failure:
+                                    logger.warning(
+                                        "[Codex] 提前识别到 OAuth 阻塞页 (step %d): %s | URL=%s",
+                                        step + 1,
+                                        failure["error_detail"],
+                                        failure["current_url"],
+                                    )
+                                    _screenshot(page, f"codex_04_workspace_blocked_{step + 1}.png")
+                                    failure_result = failure
+                                    break
                                 logger.info("[Codex] 已点击继续 (step %d)", step + 1)
                         except Exception:
                             pass
+                        if failure_result:
+                            break
                         continue
                     else:
                         logger.warning("[Codex] 无法选择 workspace '%s' (step %d)", workspace_name, step + 1)
-
-                elif workspace_name:
-                    # 非工作空间选择页，但可能有 workspace 文本（如 organization 页）
-                    try:
-                        ws_btn = page.locator(f'text="{workspace_name}"').first
-                        if ws_btn.is_visible(timeout=1000):
-                            ws_btn.click()
-                            time.sleep(1)
-                            logger.info("[Codex] 已选择 workspace: %s (step %d)", workspace_name, step + 1)
-                    except Exception:
-                        pass
 
                 # Organization 页面的下拉选择
                 if "organization" in page.url:
@@ -736,90 +1227,18 @@ def login_codex_via_browser(email, password, mail_client=None):
 
             # 处理邮箱验证码页面（可能在 consent 流程中出现）
             try:
-                otp_input = page.locator(_OTP_INPUT_SELECTORS).first
-                if otp_input.is_visible(timeout=2000) and mail_client:
-                    logger.info(
-                        "[Codex] 需要邮箱验证码 (step %d)，等待 emailId > %d 的新邮件...",
-                        step + 1,
-                        _email_id_before_login,
+                if _is_otp_input_visible(page, timeout=2000) and mail_client:
+                    submit_status = _resolve_email_verification(
+                        page,
+                        mail_client=mail_client,
+                        email=email,
+                        after_email_id=_email_id_before_login,
+                        used_email_ids=_used_email_ids,
+                        wait_log=f"[Codex] 需要邮箱验证码 (step {step + 1})，等待 emailId > %d 的新邮件...",
+                        require_sender=True,
                     )
-                    otp = None
-                    otp_email_id = 0
-                    page_left_code = False
-                    t0 = time.time()
-                    while time.time() - t0 < 120:
-                        if not _is_otp_input_visible(page, timeout=300):
-                            page_left_code = True
-                            logger.info("[Codex] 验证码页已退出，继续后续授权流程")
-                            break
-                        for em in mail_client.search_emails_by_recipient(email, size=5):
-                            # 只接受比快照更新的邮件
-                            email_id = em.get("emailId", 0)
-                            if email_id <= _email_id_before_login or email_id in _used_email_ids:
-                                continue
-                            sender = (em.get("sendEmail") or "").lower()
-                            if "openai" not in sender and "chatgpt" not in sender:
-                                continue
-                            subj = (em.get("subject") or "").lower()
-                            if "invited" in subj or "invitation" in subj:
-                                continue
-                            otp = mail_client.extract_verification_code(em)
-                            if otp:
-                                otp_email_id = email_id
-                                break
-                        if otp:
-                            break
-                        time.sleep(3)
-                    if otp:
-                        submit_ok = False
-                        for submit_attempt in range(1, 3):
-                            otp_input = page.locator(_OTP_INPUT_SELECTORS).first
-                            if not otp_input.is_visible(timeout=2000):
-                                submit_ok = True
-                                break
-
-                            otp_input.fill(otp)
-                            time.sleep(0.5)
-                            page.locator(
-                                'button[type="submit"], button:has-text("Continue"), button:has-text("继续")'
-                            ).first.click()
-                            logger.info("[Codex] 已输入验证码: %s", otp)
-
-                            submit_status, submit_detail = _wait_for_otp_submit_result(page, timeout=12)
-                            if submit_status == "accepted":
-                                submit_ok = True
-                                break
-                            if submit_status == "invalid":
-                                _used_email_ids.add(otp_email_id)
-                                detail_suffix = f"，命中提示: {submit_detail}" if submit_detail else ""
-                                logger.warning(
-                                    "[Codex] 验证码邮件 %s（code=%s）被页面判定无效%s，标记并跳过该邮件",
-                                    otp_email_id,
-                                    otp,
-                                    detail_suffix,
-                                )
-                                break
-
-                            if submit_attempt < 2:
-                                logger.warning(
-                                    "[Codex] 验证码邮件 %s（code=%s）提交后未确认成功，准备重试第 %d/2 次",
-                                    otp_email_id,
-                                    otp,
-                                    submit_attempt + 1,
-                                )
-                                time.sleep(2)
-                            else:
-                                _used_email_ids.add(otp_email_id)
-                                logger.warning(
-                                    "[Codex] 验证码邮件 %s（code=%s）提交后仍未确认成功，标记并跳过该邮件",
-                                    otp_email_id,
-                                    otp,
-                                )
-
-                        if submit_ok:
-                            _used_email_ids.add(otp_email_id)
-                        continue
-                    if page_left_code:
+                    if submit_status == "accepted":
+                        logger.info("[Codex] 验证码页已退出，继续后续授权流程")
                         continue
             except Exception:
                 pass
@@ -830,13 +1249,25 @@ def login_codex_via_browser(email, password, mail_client=None):
                 ).first
                 if consent_btn.is_visible(timeout=5000):
                     logger.info("[Codex] 点击同意/继续按钮 (step %d)...", step + 1)
+                    previous_url = page.url
                     consent_btn.click()
-                    time.sleep(5)
+                    failure = _wait_for_oauth_page_progress(page, previous_url=previous_url, timeout=5)
                     _screenshot(page, f"codex_04_consent_{step + 1}.png")
+                    if failure:
+                        logger.warning(
+                            "[Codex] 提前识别到 OAuth 阻塞页 (step %d): %s | URL=%s",
+                            step + 1,
+                            failure["error_detail"],
+                            failure["current_url"],
+                        )
+                        failure_result = failure
+                        break
                 else:
-                    break
+                    time.sleep(1)
+                    continue
             except Exception:
-                break
+                time.sleep(1)
+                continue
 
         # 等待 redirect callback 获取 auth code
         for _ in range(30):
@@ -858,15 +1289,54 @@ def login_codex_via_browser(email, password, mail_client=None):
 
         if not auth_code:
             _screenshot(page, "codex_05_no_callback.png")
+            body_excerpt = _page_excerpt(page)
             logger.warning("[Codex] 未获取到 auth code，当前 URL: %s", page.url)
+            failure_result = _build_oauth_failure_result(page.url, body_excerpt)
 
         browser.close()
 
     if not auth_code:
-        logger.error("[Codex] OAuth 登录失败: 未获取到 authorization code")
+        detail = (
+            failure_result.get("error_detail") if isinstance(failure_result, dict) else "未获取到 authorization code"
+        )
+        logger.error("[Codex] OAuth 登录失败: %s", detail)
+        if return_result:
+            return failure_result or {
+                "ok": False,
+                "bundle": None,
+                "error_type": "auth_code_missing",
+                "error_detail": "未获取到 authorization code",
+                "retryable": True,
+            }
         return None
 
-    return _exchange_auth_code(auth_code, code_verifier, fallback_email=email)
+    bundle = _exchange_auth_code(auth_code, code_verifier, fallback_email=email)
+    if bundle:
+        plan_type = str(bundle.get("plan_type") or "").lower()
+        if plan_type != "team":
+            detail = f"登录后 plan={plan_type or 'unknown'}，未进入 Team workspace"
+            logger.error("[Codex] OAuth 登录失败: %s", detail)
+            if return_result:
+                return {
+                    "ok": False,
+                    "bundle": None,
+                    "error_type": "non_team_plan",
+                    "error_detail": detail,
+                    "retryable": True,
+                }
+            return None
+
+    if return_result:
+        if bundle:
+            return {"ok": True, "bundle": bundle, "error_type": None, "error_detail": None, "retryable": False}
+        return {
+            "ok": False,
+            "bundle": None,
+            "error_type": "token_exchange_failed",
+            "error_detail": "Token 交换失败",
+            "retryable": True,
+        }
+    return bundle
 
 
 def login_codex_via_session():
@@ -991,6 +1461,10 @@ class SessionCodexAuthFlow:
             if self.auth_code:
                 return "completed", None
 
+        blocking_failure = _detect_early_oauth_block(self.page)
+        if blocking_failure:
+            return blocking_failure["error_type"], blocking_failure["error_detail"]
+
         if self._visible_locator(self.CODE_SELECTORS, timeout_ms=800):
             return "code_required", None
         if self._visible_locator(self.PASSWORD_SELECTORS, timeout_ms=800):
@@ -1083,12 +1557,9 @@ class SessionCodexAuthFlow:
         acted = False
 
         try:
-            if "workspace" in self.page.url and self.workspace_name:
-                ws_btn = self.page.locator(f'text="{self.workspace_name}"').first
-                if ws_btn.is_visible(timeout=1000):
-                    ws_btn.click()
-                    logger.info("[Codex] 主号选择 workspace: %s", self.workspace_name)
-                    time.sleep(2)
+            if self.workspace_name and _is_workspace_selection_page(self.page):
+                if _select_team_workspace(self.page, self.workspace_name):
+                    logger.info("[Codex] 主号已选择目标 workspace")
                     acted = True
         except Exception:
             pass
@@ -1156,10 +1627,15 @@ class SessionCodexAuthFlow:
             if step == "password_required":
                 if self._switch_password_to_otp():
                     continue
+                if self._auto_fill_password():
+                    continue
                 return {
                     "step": "unsupported_password",
                     "detail": "主号 Codex 当前停留在密码页，且未找到一次性验证码入口",
                 }
+
+            if step in _EARLY_OAUTH_BLOCK_FAILURE_TYPES:
+                return {"step": step, "detail": detail}
 
             if step == "email_required":
                 if self._auto_fill_email():
@@ -1183,7 +1659,12 @@ class SessionCodexAuthFlow:
         from autoteam.chatgpt_api import ChatGPTTeamAPI
 
         self.chatgpt = ChatGPTTeamAPI()
-        self.chatgpt.start_with_session(self.session_token, self.account_id, self.workspace_name)
+        self.chatgpt.start_with_session(
+            self.session_token,
+            self.account_id,
+            self.workspace_name,
+            require_browser=True,
+        )
         self.page = self.chatgpt.context.new_page()
         self._attach_callback_listeners()
         self._inject_auth_cookies()
@@ -1241,12 +1722,14 @@ class SessionCodexAuthFlow:
 
 class MainCodexLoginFlow(SessionCodexAuthFlow):
     def __init__(self):
+        from autoteam.admin_state import get_admin_password
+
         super().__init__(
             email=get_admin_email(),
             session_token=get_admin_session_token(),
             account_id=get_chatgpt_account_id(),
             workspace_name=get_chatgpt_workspace_name(),
-            password="",
+            password=get_admin_password(),
             password_callback=None,
             auth_file_callback=save_main_auth_file,
         )
@@ -1264,9 +1747,9 @@ class MainCodexSyncFlow(MainCodexLoginFlow):
     def complete(self):
         info = super().complete()
 
-        from autoteam.cpa_sync import sync_main_codex_to_cpa
+        from autoteam.sync_targets import sync_main_codex_to_configured_targets
 
-        sync_main_codex_to_cpa(info["auth_file"])
+        sync_main_codex_to_configured_targets(info["auth_file"])
         return {
             "email": info.get("email"),
             "auth_file": info.get("auth_file"),
